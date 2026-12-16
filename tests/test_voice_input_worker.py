@@ -1,6 +1,5 @@
 import array
 import contextlib
-import importlib.util
 import io
 import json
 import math
@@ -20,10 +19,9 @@ from unittest import mock
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 MODULE_PATH = PROJECT_ROOT / "runtime" / "voice_input_worker.py"
-MODULE_SPEC = importlib.util.spec_from_file_location("voice_input_worker", MODULE_PATH)
-voice_input_worker = importlib.util.module_from_spec(MODULE_SPEC)
-assert MODULE_SPEC and MODULE_SPEC.loader
-MODULE_SPEC.loader.exec_module(voice_input_worker)
+sys.path.insert(0, str(MODULE_PATH.parent))
+import speech_backends
+import voice_input_worker
 
 
 def write_wav(file_path: Path, samples: list[int], sample_rate: int = 16000) -> None:
@@ -37,17 +35,17 @@ def write_wav(file_path: Path, samples: list[int], sample_rate: int = 16000) -> 
 
 class VoiceInputWorkerTests(unittest.TestCase):
     def test_normalize_language_mode(self) -> None:
-        self.assertIsNone(voice_input_worker.normalize_language_mode(None))
-        self.assertIsNone(voice_input_worker.normalize_language_mode("auto"))
-        self.assertEqual(voice_input_worker.normalize_language_mode("en"), "en")
-        self.assertEqual(voice_input_worker.normalize_language_mode("zh"), "zh")
-        self.assertIsNone(voice_input_worker.normalize_language_mode("de"))
+        self.assertIsNone(speech_backends.normalize_language_mode(None))
+        self.assertIsNone(speech_backends.normalize_language_mode("auto"))
+        self.assertEqual(speech_backends.normalize_language_mode("en"), "en")
+        self.assertEqual(speech_backends.normalize_language_mode("zh"), "zh")
+        self.assertIsNone(speech_backends.normalize_language_mode("de"))
 
     def test_is_probable_no_speech_detects_silence(self) -> None:
         with tempfile.TemporaryDirectory(prefix="voice-input-worker-") as temp_dir_name:
             audio_path = Path(temp_dir_name) / "silence.wav"
             write_wav(audio_path, [0] * 3200)
-            self.assertTrue(voice_input_worker.is_probable_no_speech(str(audio_path)))
+            self.assertTrue(speech_backends.is_probable_no_speech(str(audio_path)))
 
     def test_is_probable_no_speech_accepts_non_silent_audio(self) -> None:
         with tempfile.TemporaryDirectory(prefix="voice-input-worker-") as temp_dir_name:
@@ -57,7 +55,7 @@ class VoiceInputWorkerTests(unittest.TestCase):
                 for index in range(3200)
             ]
             write_wav(audio_path, samples)
-            self.assertFalse(voice_input_worker.is_probable_no_speech(str(audio_path)))
+            self.assertFalse(speech_backends.is_probable_no_speech(str(audio_path)))
 
     def test_prepare_model_install_downloads_into_model_directory(self) -> None:
         with tempfile.TemporaryDirectory(prefix="voice-input-worker-model-") as temp_dir_name:
@@ -75,7 +73,7 @@ class VoiceInputWorkerTests(unittest.TestCase):
             fake_hf_module.snapshot_download = fake_snapshot_download  # type: ignore[attr-defined]
 
             with mock.patch.dict("sys.modules", {"huggingface_hub": fake_hf_module}):
-                voice_input_worker.prepare_model_install(str(model_path), "fixtures/model", "main")
+                speech_backends.prepare_model_install(str(model_path), "fixtures/model", "main")
 
             self.assertTrue((model_path / "weights.bin").exists())
 
@@ -91,7 +89,7 @@ def run_serve(backend_kind: str, model_path: str, stdin_text: str = "") -> tuple
     return code, messages, stderr.getvalue()
 
 
-class RecordingBackend(voice_input_worker.Backend):
+class RecordingBackend(speech_backends.Backend):
     """A stand-in backend: records the start's order and the warm-up clip it was given."""
 
     def __init__(self, events: list, fail_with: Optional[Exception] = None, warn: Optional[str] = None):
@@ -101,24 +99,25 @@ class RecordingBackend(voice_input_worker.Backend):
         self.clip_path: Optional[str] = None
         self.clip_facts: dict = {}
 
-    def load(self, warm_up_clip: str) -> None:
+    def load(self) -> None:
         self.events.append("load")
-        self.clip_path = warm_up_clip
+        if self.warn:
+            warnings.warn(self.warn)
+
+    def transcribe_file(self, audio_path, language_mode, *, warm_up=False):
+        if not warm_up:
+            self.events.append(("transcribe", audio_path, language_mode))
+            return speech_backends.TranscriptionResult(text="hello", detected_language="en")
+        self.events.append("warm-up")
+        self.clip_path = warm_up_clip = audio_path
         with wave.open(warm_up_clip, "rb") as wav_file:
             self.clip_facts = {
                 "channels": wav_file.getnchannels(), "width": wav_file.getsampwidth(),
                 "rate": wav_file.getframerate(), "frames": wav_file.getnframes(),
             }
-        self.clip_facts["silent"] = voice_input_worker.is_probable_no_speech(warm_up_clip)
-        if self.warn:
-            warnings.warn(self.warn)
+        self.clip_facts["silent"] = speech_backends.is_probable_no_speech(warm_up_clip)
         if self.fail_with:
             raise self.fail_with
-
-    def transcribe_file(self, audio_path: str, language_mode):
-        self.events.append(("transcribe", audio_path, language_mode))
-        return voice_input_worker.TranscriptionResult(text="hello", detected_language="en")
-
 
 class WorkerStartTests(unittest.TestCase):
     """`serve` writes `ready` only after the backend loaded and transcribed the warm-up clip (AC-001, AC-004)."""
@@ -151,7 +150,7 @@ class WorkerStartTests(unittest.TestCase):
         code, messages, stderr = self.serve_with(backend)
         self.assertEqual(code, 0)
         self.assertEqual(messages, [{"type": "ready", "backendKind": "mlx"}])
-        self.assertEqual(events, [("build", "mlx", self.model_path), "load", ("emit", "ready")])
+        self.assertEqual(events, [("build", "mlx", self.model_path), "load", "warm-up", ("emit", "ready")])
         self.assertEqual(stderr, "")
 
     def test_warm_up_clip_is_a_one_second_non_silent_wav_removed_after_the_start(self) -> None:
@@ -229,14 +228,15 @@ class BackendLoadTests(unittest.TestCase):
 
         fake_mlx = ModuleType("mlx_whisper")
         fake_mlx.transcribe = fake_transcribe  # type: ignore[attr-defined]
-        backend = voice_input_worker.MlxBackend("/models/whisper-small-mlx")
+        backend = speech_backends.MlxBackend("/models/whisper-small-mlx")
         with mock.patch.dict("sys.modules", {"mlx_whisper": fake_mlx}):
-            backend.load("/tmp/warm-up.wav")
+            backend.load()
+            backend.transcribe_file("/tmp/warm-up.wav", "en", warm_up=True)
         self.assertEqual(calls, [("/tmp/warm-up.wav", {"path_or_hf_repo": "/models/whisper-small-mlx", "language": "en"})])
         # Requests use what `load` imported: no library import after the start.
         with mock.patch.dict("sys.modules", {"mlx_whisper": None}):
             result = backend.transcribe_file("/tmp/request.wav", None)
-        self.assertEqual(result, voice_input_worker.TranscriptionResult(text="hi", detected_language="en"))
+        self.assertEqual(result, speech_backends.TranscriptionResult(text="hi", detected_language="en"))
         self.assertEqual(calls[-1], ("/tmp/request.wav", {"path_or_hf_repo": "/models/whisper-small-mlx"}))
 
     def test_faster_whisper_load_builds_the_model_and_decodes_the_clip_without_voice_detection(self) -> None:
@@ -258,9 +258,10 @@ class BackendLoadTests(unittest.TestCase):
 
         fake_fw = ModuleType("faster_whisper")
         fake_fw.WhisperModel = FakeWhisperModel  # type: ignore[attr-defined]
-        backend = voice_input_worker.FasterWhisperBackend("/models/faster-whisper-small")
+        backend = speech_backends.FasterWhisperBackend("/models/faster-whisper-small")
         with mock.patch.dict("sys.modules", {"faster_whisper": fake_fw}):
-            backend.load("/tmp/warm-up.wav")
+            backend.load()
+            backend.transcribe_file("/tmp/warm-up.wav", "en", warm_up=True)
         self.assertEqual(constructed, [("/models/faster-whisper-small", {"device": "cpu", "compute_type": "int8"})])
         self.assertEqual(transcribed, [("/tmp/warm-up.wav", {
             "language": "en", "vad_filter": False, "beam_size": 1, "condition_on_previous_text": False,
@@ -268,7 +269,7 @@ class BackendLoadTests(unittest.TestCase):
         self.assertEqual(consumed, ["/tmp/warm-up.wav"])
         with mock.patch.dict("sys.modules", {"faster_whisper": None}):
             result = backend.transcribe_file("/tmp/request.wav", "en")
-        self.assertEqual(result, voice_input_worker.TranscriptionResult(text="hi", detected_language="en"))
+        self.assertEqual(result, speech_backends.TranscriptionResult(text="hi", detected_language="en"))
         self.assertEqual(transcribed[-1][1]["vad_filter"], True)
         self.assertEqual(len(constructed), 1)
 
@@ -305,17 +306,17 @@ class LoudnessTests(unittest.TestCase):
     }
 
     def test_equals_the_audioop_values_of_rt010(self) -> None:
-        results = {name: voice_input_worker.pcm_rms(payload, width) for name, payload, width in rt010_cases()}
+        results = {name: speech_backends.pcm_rms(payload, width) for name, payload, width in rt010_cases()}
         self.assertEqual(results, self.RT010_VALUES)
 
     def test_three_byte_samples(self) -> None:
-        self.assertEqual(voice_input_worker.pcm_rms(pcm24([119, -119, 120, -120] * 10), 3), 119)
-        self.assertEqual(voice_input_worker.pcm_rms(pcm24([8388607, -8388608] * 10), 3), 8388607)
+        self.assertEqual(speech_backends.pcm_rms(pcm24([119, -119, 120, -120] * 10), 3), 119)
+        self.assertEqual(speech_backends.pcm_rms(pcm24([8388607, -8388608] * 10), 3), 8388607)
 
     def test_empty_payload_is_zero_and_a_partial_trailing_sample_is_ignored(self) -> None:
-        self.assertEqual(voice_input_worker.pcm_rms(b"", 2), 0)
-        self.assertEqual(voice_input_worker.pcm_rms(b"\x10", 2), 0)
-        self.assertEqual(voice_input_worker.pcm_rms(struct.pack("<hh", 300, -300) + b"\x10", 2), 300)
+        self.assertEqual(speech_backends.pcm_rms(b"", 2), 0)
+        self.assertEqual(speech_backends.pcm_rms(b"\x10", 2), 0)
+        self.assertEqual(speech_backends.pcm_rms(struct.pack("<hh", 300, -300) + b"\x10", 2), 300)
 
 
 class StartFailureProcessTests(unittest.TestCase):

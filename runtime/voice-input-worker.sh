@@ -44,33 +44,12 @@ resolve_backend() {
   exit 1
 }
 
-bootstrap_venv() {
-  local backend="$1"
-  local python_bin
-  python_bin="$(find_python)"
-
-  if [[ ! -x "$VENV_DIR/bin/python" ]]; then
-    "$python_bin" -m venv "$VENV_DIR"
-  fi
-
-  if [[ ! -f "$BOOTSTRAP_STAMP" ]]; then
-    local requirements_file="$RUNTIME_ROOT/requirements-$backend.txt"
-
-    if [[ ! -f "$requirements_file" ]]; then
-      echo "Missing requirements file: $requirements_file" >&2
-      exit 1
-    fi
-
-    "$VENV_DIR/bin/python" "$RUNTIME_ROOT/run_pip_ipv4.py" install --requirement "$requirements_file" >/dev/null
-    touch "$BOOTSTRAP_STAMP"
-  fi
-}
-
-main() {
-  local backend
-  backend="$(resolve_backend "$@")"
-  bootstrap_venv "$backend"
-  exec "$VENV_DIR/bin/python" "$RUNTIME_ROOT/voice_input_worker.py" "$@"
-}
-
-main "$@"
+python_bin="$(find_python)"
+if [[ "$1" == prepare && " $* " == *" --lock-file "* ]]; then
+  exec "$python_bin" "$RUNTIME_ROOT/prepare_guard.py" "$@"
+fi
+backend="$(resolve_backend "$@")"
+if [[ ! -x "$VENV_DIR/bin/python" || ! -f "$BOOTSTRAP_STAMP" ]]; then
+  "$python_bin" "$RUNTIME_ROOT/prepare_guard.py" bootstrap --backend "$backend"
+fi
+exec "$VENV_DIR/bin/python" "$RUNTIME_ROOT/voice_input_worker.py" "$@"

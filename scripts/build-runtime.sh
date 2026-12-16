@@ -9,7 +9,7 @@ WORK_DIR="$PROJECT_ROOT/.work"
 
 PLATFORM="${1:-}"
 ARCH="${2:-}"
-RUNTIME_VERSION="${AUTOBYTEUS_VOICE_RUNTIME_VERSION:-0.3.2}"
+RUNTIME_VERSION="${AUTOBYTEUS_VOICE_RUNTIME_VERSION:-0.4.0}"
 
 if [[ -z "$PLATFORM" || -z "$ARCH" ]]; then
   echo "Usage: build-runtime.sh <platform> <arch>" >&2
@@ -46,8 +46,9 @@ STAGING_DIR="$BUILD_DIR/staging"
 rm -rf "$BUILD_DIR"
 mkdir -p "$STAGING_DIR/bin"
 
-cp "$PROJECT_ROOT/runtime/voice_input_worker.py" "$STAGING_DIR/voice_input_worker.py"
-cp "$PROJECT_ROOT/runtime/run_pip_ipv4.py" "$STAGING_DIR/run_pip_ipv4.py"
+for module in voice_input_worker speech_backends transcription_service transcription_server prepare_guard run_pip_ipv4; do
+  cp "$PROJECT_ROOT/runtime/$module.py" "$STAGING_DIR/"
+done
 cp "$PROJECT_ROOT/runtime/requirements-mlx.txt" "$STAGING_DIR/requirements-mlx.txt"
 cp "$PROJECT_ROOT/runtime/requirements-faster-whisper.txt" "$STAGING_DIR/requirements-faster-whisper.txt"
 

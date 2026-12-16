@@ -8,7 +8,7 @@ design practice is not repeated here.
 It holds what every future change here follows. One ticket's decisions and
 evidence stay in that ticket's documents.
 
-This file describes the 0.3.x line (the Python worker). The v1.0 work on `main`
+This file describes the 0.4.x line (the Python worker). The v1.0 work on `main`
 has a different architecture and keeps its own design notes.
 
 ## Architecture Overview
@@ -23,7 +23,7 @@ has a different architecture and keeps its own design notes.
   start, then runs the worker with the same arguments.
 - **Worker** (`runtime/voice_input_worker.py`): `prepare` downloads a model into a
   folder; `serve` starts one backend for one model folder and answers
-  transcription requests over stdin/stdout. Each backend class owns its library
+  transcription requests over stdin/stdout. Each backend class in `speech_backends.py` owns its library
   and its loaded model.
 - **Manifest** (`scripts/generate-manifest.mjs`): `voice-input-runtime-manifest.json`
   with each bundle's URL, checksum, backend, entrypoint and model source; the
@@ -57,6 +57,19 @@ adding, never by renaming or removing.
   Near-silent audio is answered `noSpeech: true` without using the model. A
   request that fails is answered `ok: false` with the error; the worker keeps
   serving.
+
+## HTTP and preparation
+
+- The CLI also offers `serve-http` (see README). `transcription_server.py` owns the HTTP
+  listener, Bearer check, multipart decoding, limits and metadata-only remote logs. It announces
+  one JSON line with type listening and port after PCM warm-up. It exits on SIGTERM or stdin EOF.
+- `transcription_service.py` serializes calls in arrival order, controls admission and idle unload.
+  The backends share one no-speech rule. File and PCM entries warm through the respective call;
+  PCM passes a float32 array to the library. Each backend owns releasing its model and cache.
+- Launchers dispatch prepare with --lock-file to `prepare_guard.py` on the system Python before
+  bootstrap. Its OS lock covers both environment bootstrap and model download. EOF cancels its
+  child, including during bootstrap. The other commands use the same bootstrap before the worker.
+  The stamp assumes identical requirements on overlay upgrades.
 
 ## Conventions
 

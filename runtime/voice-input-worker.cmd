@@ -6,9 +6,11 @@ for %%I in ("%SCRIPT_DIR%..") do set "RUNTIME_ROOT=%%~fI"
 set "VENV_DIR=%RUNTIME_ROOT%\.venv"
 set "BOOTSTRAP_STAMP=%VENV_DIR%\.bootstrap-complete"
 
+set "GUARDED="
 set "BACKEND="
 set "NEXT_IS_BACKEND=0"
 for %%A in (%*) do (
+  if "%%~A"=="--lock-file" set "GUARDED=1"
   if "!NEXT_IS_BACKEND!"=="1" (
     set "BACKEND=%%~A"
     set "NEXT_IS_BACKEND=0"
@@ -45,21 +47,15 @@ if "%PYTHON_EXE%"=="" (
   exit /b 1
 )
 
-if not exist "%VENV_DIR%\Scripts\python.exe" (
-  call "%PYTHON_EXE%" %PYTHON_FLAG% -m venv "%VENV_DIR%" || exit /b 1
+if defined GUARDED (
+  "%PYTHON_EXE%" %PYTHON_FLAG% "%RUNTIME_ROOT%\prepare_guard.py" %*
+  exit /b !ERRORLEVEL!
 )
-
-if not exist "%BOOTSTRAP_STAMP%" (
-  set "REQUIREMENTS_FILE=%RUNTIME_ROOT%\requirements-%BACKEND%.txt"
-  if not exist "%REQUIREMENTS_FILE%" (
-    echo Missing requirements file: %REQUIREMENTS_FILE% 1>&2
-    exit /b 1
-  )
-
-  "%VENV_DIR%\Scripts\python.exe" "%RUNTIME_ROOT%\run_pip_ipv4.py" install --requirement "%REQUIREMENTS_FILE%" >nul || exit /b 1
-  > "%BOOTSTRAP_STAMP%" echo ok
-)
-
+if not exist "%VENV_DIR%\Scripts\python.exe" goto bootstrap
+if exist "%BOOTSTRAP_STAMP%" goto run
+:bootstrap
+"%PYTHON_EXE%" %PYTHON_FLAG% "%RUNTIME_ROOT%\prepare_guard.py" bootstrap --backend "%BACKEND%" || exit /b 1
+:run
 "%VENV_DIR%\Scripts\python.exe" "%RUNTIME_ROOT%\voice_input_worker.py" %*
 exit /b %ERRORLEVEL%
 

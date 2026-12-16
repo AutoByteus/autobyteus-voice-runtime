@@ -1,12 +1,12 @@
 # AutoByteus Voice Runtime
 
-This project packages the downloadable `Voice Input` runtime used by the desktop app.
+This project packages the downloadable `Voice Input` runtime used by the Voice Input extension.
 
 ## Responsibilities
 
 - package platform-specific Voice Input worker bundles
 - publish lightweight release metadata for local bilingual bootstrap
-- generate the runtime manifest consumed by `autobyteus-web`
+- generate the runtime manifest consumed by Voice Input
 - publish versioned runtime assets under this repository's own `v*` release lane
 
 ## Intended Output
@@ -37,12 +37,22 @@ autobyteus-voice-runtime/
   - computes SHA-256 checksums
   - emits the schema v2 manifest with GitHub release bundle URLs and local-bootstrap model metadata
 
-## Current Status
+## Transcription server (0.4)
 
-This repository now owns the v2 app-facing runtime release contract:
+Voice Input prepares the runtime only when the owner chooses Built-in. The bundle contains
+no model or Python environment. macOS on Apple silicon uses MLX; Intel macOS, Linux x64 and
+Windows x64 use faster-whisper. The 0.3.2 requirements are unchanged.
 
-- macOS Apple Silicon uses an MLX-backed worker (`mlx-whisper`)
-- macOS x64, Linux x64, and Windows x64 use `faster-whisper`
-- release assets remain GitHub-release-hosted and installable by the Electron extension manager, but the bilingual model itself is now fetched locally during install
+Run the bundle launcher with `prepare --backend KIND --model-path DIR --model-source-repo REPO
+--lock-file PATH`, then `serve-http --backend KIND --model-path DIR --host 127.0.0.1 --port 0`.
+Keep stdin open for both commands. Wait for the JSON listening line with the selected port.
+Sharing (`--host 0.0.0.0`) requires AUTOBYTEUS_TRANSCRIPTION_API_KEY in the process environment
+and Authorization: Bearer on every request. Use a trusted private network; HTTP is not encrypted.
 
-The remaining proof point is end-to-end validation from the desktop app against a real published runtime release.
+GET /v1/models lists the model. POST /v1/audio/transcriptions accepts multipart form data up
+to 25 MiB, with a mono 16 kHz PCM16 WAV as file, optional language (en or zh; otherwise automatic),
+and response_format=json. It answers with text (empty for silence) and language when detected.
+The server decodes in memory without ffmpeg. It accepts one active dictation and four waiting;
+another gets 503. It releases the model after 30 minutes idle while remaining reachable.
+
+The file-based serve and prepare without a lock file remain available. See DESIGN.md and TESTING.md.

@@ -1,6 +1,6 @@
 # Testing
 
-How the 0.3.x Voice Input runtime is tested: which layers exist and what each proves, how to run them, the
+How the 0.4.x Voice Input runtime is tested: which layers exist and what each proves, how to run them, the
 environments and data they need, and the rules every test run follows. Read it before planning or running
 validation. A ticket's results and evidence belong in that ticket's validation report.
 
@@ -26,6 +26,14 @@ validation. A ticket's results and evidence belong in that ticket's validation r
 
 There are no gated suites in the repository: live and bundle runs are ticket probes, because they need models,
 `ffmpeg` and the desktop's code from another repository.
+
+## Server and launcher tests
+
+Run `python3 -B -m unittest discover -s tests -v` with the interpreter matrix above. This includes
+the stdin suite, loopback HTTP and refusal cases, a controlled idle timer, FIFO and process lock tests.
+The guard tests use Unix venv layout. For a live check, run the extracted launcher under an allowlisted
+environment in an isolated folder. Keep stdin piped until the listening line, GET /v1/models and POST
+a synthetic 16 kHz WAV, then close stdin and verify exit. No real microphone, provider or owner data.
 
 ## Fresh-Start Build
 
