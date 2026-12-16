@@ -65,3 +65,40 @@ class ServerTests(unittest.TestCase):
         self.service.transcribe.assert_not_called()
         self.service.transcribe.side_effect = Busy()
         self.call(503, form())
+
+class LaunchTests(unittest.TestCase):
+    def test_listening_after_warm_up_then_exit_on_pipe_eof(self):
+        import subprocess
+        import tempfile
+        import os
+        with tempfile.TemporaryDirectory() as root:
+            Path(root, "mlx_whisper.py").write_text("""
+def transcribe(data, **options):
+    assert len(data) == 16000
+    return {"text": "hello"}
+""")
+            Path(root, "numpy.py").write_text("""
+float32 = float
+class Samples:
+    def astype(self, dtype): return self
+    def __truediv__(self, value): return [0] * self.count
+def frombuffer(data, dtype):
+    samples = Samples()
+    samples.count = len(data) // 2
+    return samples
+""")
+            cmd = [sys.executable, "-B", str(Path(__file__).resolve().parents[1] / "runtime/voice_input_worker.py"),
+                   "serve-http", "--backend", "mlx", "--model-path", root, "--host"]
+            env = dict(os.environ, PYTHONPATH=root)
+            env.pop("AUTOBYTEUS_TRANSCRIPTION_API_KEY", None)
+            with subprocess.Popen(cmd + ["127.0.0.1", "--port", "0"], env=env, stdin=subprocess.PIPE,
+                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as child:
+                listening = json.loads(child.stdout.readline())
+                self.assertEqual(listening["type"], "listening")
+                self.assertGreater(listening["port"], 0)
+                self.assertEqual(child.communicate(timeout=4), ("", ""))
+                self.assertEqual(child.returncode, 0)
+            bad = subprocess.run(cmd + ["0.0.0.0", "--port", "0"], env=env, input="", text=True, capture_output=True)
+            self.assertEqual(bad.returncode, 1)
+            self.assertEqual(len(bad.stderr.splitlines()), 1)
+            self.assertEqual(bad.stdout, "")

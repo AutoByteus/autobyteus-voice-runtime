@@ -130,15 +130,15 @@ class TranscriptionServer(ThreadingHTTPServer):
         print("Transcription request failed.", file=sys.stderr)
 
 
-def watch_parent():
+def watch_parent(stopped):
     while os.read(0, 1):
         pass
-    # The listener and any in-flight recognition belong to the parent.
-    os._exit(0)
+    stopped.set()
 
 
 def serve(args, key):
-    threading.Thread(target=watch_parent, daemon=True).start()
+    stopped = threading.Event()
+    threading.Thread(target=watch_parent, args=(stopped,), daemon=True).start()
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
     try:
         if args.host != "127.0.0.1" and not key:
@@ -157,5 +157,10 @@ def serve(args, key):
         print(f"Voice Input worker could not start the transcription server: {reason}", file=sys.stderr)
         return 1
     with server:
+        if stopped.is_set():
+            return 0
         print(json.dumps({"type": "listening", "port": server.server_port}), flush=True)
-        server.serve_forever()
+        server.timeout = .2
+        while not stopped.is_set():
+            server.handle_request()
+    return 0
