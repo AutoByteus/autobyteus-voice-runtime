@@ -63,28 +63,38 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(data)
 
-    def fail(self, status, reason, outcome="failed"):
+    def fail(self, status, reason, outcome="failed", *, unread=0):
+        # Closing mid-upload can turn a refusal into a connection reset at the client.
+        # Discard only an in-limit body; never parse rejected audio or wait for an oversized one.
+        while 0 < unread <= MAX_BYTES:
+            chunk = self.rfile.read(min(unread, 64 * 1024))
+            if not chunk:
+                break
+            unread -= len(chunk)
         self.send_json(status, {"error": {"message": reason}}, outcome)
 
     def dispatch(self):
+        try:
+            length = int(self.headers.get("Content-Length", "0"))
+        except ValueError:
+            length = 0
         if self.server.key:
             value = self.headers.get("Authorization", "").encode()
             if not hmac.compare_digest(value, b"Bearer " + self.server.key):
-                return self.fail(401, "The transcription server refused the key.", "refused-key")
+                return self.fail(401, "The transcription server refused the key.", "refused-key", unread=length)
         if self.command == "GET" and self.path == "/v1/models":
             model = {"id": self.server.model, "object": "model"}
             return self.send_json(200, {"object": "list", "data": [model]}, "ok")
         if self.command != "POST" or self.path != "/v1/audio/transcriptions":
-            return self.fail(404, "Unknown transcription route.")
+            return self.fail(404, "Unknown transcription route.", unread=length)
+        if length > MAX_BYTES:
+            return self.fail(413, "Recording too large.", "too-large")
+        if length <= 0 or self.headers.get("Transfer-Encoding"):
+            return self.unsupported_audio(unread=length)
         try:
-            length = int(self.headers.get("Content-Length", "-1"))
-            if length > MAX_BYTES:
-                return self.fail(413, "Recording too large.", "too-large")
-            if length <= 0 or self.headers.get("Transfer-Encoding"):
-                raise ValueError()
             pcm, language = recording(self.headers, self.rfile.read(length))
         except (ValueError, KeyError, EOFError, wave.Error):
-            return self.fail(400, "Expected a 16 kHz mono PCM16 WAV.", "unsupported-audio")
+            return self.unsupported_audio()
         self.seconds = len(pcm) / 32000
         try:
             result = self.server.service.transcribe(pcm, language)
@@ -96,6 +106,9 @@ class Handler(BaseHTTPRequestHandler):
         if result.detected_language:
             answer["language"] = result.detected_language
         self.send_json(200, answer, "ok")
+
+    def unsupported_audio(self, unread=0):
+        self.fail(400, "Expected a 16 kHz mono PCM16 WAV.", "unsupported-audio", unread=unread)
 
     def do_POST(self):
         self.seconds, self.outcome = 0, "failed"
@@ -131,8 +144,19 @@ class TranscriptionServer(ThreadingHTTPServer):
 
 
 def watch_parent(stopped):
-    while os.read(0, 1):
-        pass
+    if os.name == "nt":
+        # A pending ReadFile on stdin blocks native imports that query the same
+        # handle, including during idle reload. This pipe carries no data (C-2).
+        from ctypes import windll
+        from ctypes.wintypes import HANDLE
+        import msvcrt
+        pipe = HANDLE(msvcrt.get_osfhandle(0))
+        while windll.kernel32.PeekNamedPipe(pipe, None, 0, None, None, None):
+            if stopped.wait(.1):
+                return
+    else:
+        while os.read(0, 1):
+            pass
     stopped.set()
 
 
@@ -149,6 +173,8 @@ def serve(args, key):
         warnings.filterwarnings("ignore", message="urllib3 v2 only supports OpenSSL")
         backend = build_backend(args.backend, str(model))
         service = TranscriptionService(backend, threading.Timer)
+        if stopped.is_set():
+            return 0
         server = TranscriptionServer((args.host, args.port), service, model.name, key)
     except Exception as error:
         reason = " ".join(str(error).splitlines())
