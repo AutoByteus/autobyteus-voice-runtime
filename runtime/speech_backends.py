@@ -35,12 +35,18 @@ MODEL_MARGIN_SECONDS = 1.0
 REPETITION_ABOVE = 2.4
 
 
-Segments = Iterable[tuple[str, float]]
+Segment = tuple[str, float]
+Segments = Iterable[Segment]
+
+
+def _keep(segment: Segment) -> bool:
+    _, compression = segment
+    return compression <= REPETITION_ABOVE
 
 
 def spoken_text(segments: Segments) -> str:
     """Whisper supplies its own word spacing, including across segments."""
-    return "".join(text for text, compression in segments if compression <= REPETITION_ABOVE).strip()
+    return "".join(text for text, _ in filter(_keep, segments)).strip()
 
 
 def _float_audio(pcm: bytes):
@@ -71,7 +77,7 @@ class Backend:
     def warm_up(self) -> None:
         # The tone is not speech. Exercise both engines independently, including lazy decoding.
         tone = _float_audio(warm_up_pcm())
-        self.activity.span(tone)
+        self.activity.chunks(tone)
         segments, _ = self._transcribe_audio(tone, "en")
         for _ in segments:
             pass
@@ -81,17 +87,26 @@ class Backend:
             return TranscriptionResult("", None)
 
         audio = _float_audio(pcm)
-        span = self.activity.span(audio)
-        if span is None:
+        chunks = self.activity.chunks(audio)
+        if not chunks:
             return TranscriptionResult("", None)
 
         import numpy as np
 
-        start, end = span
-        padded = np.pad(audio[start:end], int(MODEL_MARGIN_SECONDS * 16000))
-        segments, language = self._transcribe_audio(padded, language_mode)
-        text = spoken_text(segments)
-        return TranscriptionResult(text, language if text else None)
+        decoded = []
+        for start, end in chunks:
+            padded = np.pad(audio[start:end], int(MODEL_MARGIN_SECONDS * 16000))
+            segments, language = self._transcribe_audio(padded, language_mode)
+            # Finish a lazy decode before starting the next one.
+            decoded.append((list(segments), language))
+
+        text = spoken_text(segment for segments, _ in decoded for segment in segments)
+        if not text:
+            return TranscriptionResult("", None)
+        first_language = language_mode or next(
+            language for segments, language in decoded if any(map(_keep, segments))
+        )
+        return TranscriptionResult(text, first_language)
 
     def transcribe_file(self, audio_path: str, language_mode: Optional[str]) -> TranscriptionResult:
         try:

@@ -56,8 +56,11 @@ adding, never by renaming or removing.
   one per line: `{"requestId","ok","text","detectedLanguage","noSpeech","error"}`.
   The file must be a 16 kHz mono PCM16 WAV. Audio under 0.15 s, or audio in which
   Silero VAD finds no speech, is answered empty without the model. Otherwise the model
-  hears the first-to-last speech span with 1 s of silence on each side, without conditioning
-  on previous text. Looping segments (`compression_ratio` > 2.4) are dropped. Empty text means
+  hears each speech chunk separately, without conditioning on previous text. At most
+  26 s of audio plus 1 s of silence on each side stays inside Whisper's 30 s window.
+  Looping segments (`compression_ratio` > 2.4) are dropped. The rest are joined in order
+  with the model's own spacing. Use the requested language or, in auto mode, the language
+  of the first chunk with a kept segment. Empty text means
   `noSpeech: true`. A request that fails is answered `ok: false` with the error; the worker keeps serving.
 
 ## HTTP and preparation
@@ -69,9 +72,12 @@ adding, never by renaming or removing.
   one JSON line with type listening and port after PCM warm-up. It exits on SIGTERM or stdin EOF.
 - `transcription_service.py` serializes calls in arrival order, controls admission and idle unload.
   `Backend` owns the no-speech rule above, shared by both libraries and both entry points.
-  `SpeechActivity` runs the bundled Silero VAD v6 model on the CPU. Its ONNX session and
-  the transcription model load and unload together. On any model or detector change,
-  repeat the speech and noise sweeps (autobyteus-876 AC-001 and AC-002) on both backends.
+  `SpeechActivity` runs the bundled Silero VAD v6 model on the CPU, splits long speech
+  at pauses where possible and groups adjacent segments within the chunk limit. Its
+  ONNX session and the transcription model load and unload together. The settings
+  are tuned for Whisper small and Silero v6. On any model or detector change, repeat
+  the speech and noise sweeps (autobyteus-876 AC-001 and AC-002) on both backends,
+  comparing the entire normalized text in order, not just sentence counts.
   Both entries pass a 16 kHz float32 array to the library.
 - Launchers dispatch prepare with --lock-file to `prepare_guard.py` on the system Python before
   bootstrap. Its OS lock covers both environment bootstrap and model download. EOF cancels its

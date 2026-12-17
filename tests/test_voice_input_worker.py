@@ -200,18 +200,18 @@ class SpeechDecisionTests(unittest.TestCase):
         self.assertTrue(speech_backends.spoken_text(segments) == "a b 中文")
         self.assertFalse(speech_backends.spoken_text([("x", 12.5)]))
 
-    def test_short_pcm_skips_detection_and_no_span_skips_recognition(self):
+    def test_short_pcm_skips_detection_and_no_chunks_skip_recognition(self):
         empty = speech_backends.TranscriptionResult("", None)
         self.assertEqual(self.backend.transcribe_pcm16(bytes(4798), None), empty)
-        self.activity.span.assert_not_called()
-        self.activity.span.return_value = None
+        self.activity.chunks.assert_not_called()
+        self.activity.chunks.return_value = []
         with mock.patch.object(speech_backends, "_float_audio", return_value=[0] * 2400):
             self.assertEqual(self.backend.transcribe_pcm16(bytes(4800), None), empty)
-        self.assertEqual(self.activity.span.call_count, 1)
+        self.assertEqual(self.activity.chunks.call_count, 1)
         self.decode.assert_not_called()
 
-    def test_decoder_gets_the_whole_span_with_one_second_of_zeros_on_each_side(self):
-        self.activity.span.return_value = (100, 2000)
+    def test_decoder_gets_one_chunk_with_one_second_of_zeros_on_each_side(self):
+        self.activity.chunks.return_value = [(100, 2000)]
         self.decode.return_value = ([("x", 2.41)], "zh")
         pad = lambda audio, count: [0] * count + audio + [0] * count
         with mock.patch.dict("sys.modules", {"numpy": SimpleNamespace(pad=pad)}), \
@@ -223,6 +223,34 @@ class SpeechDecisionTests(unittest.TestCase):
         self.assertEqual(len(data), 33900)
         self.assertFalse(any(data[:16000]) or any(data[-16000:]))
         self.assertTrue(data[16000:-16000] == list(range(100, 2000)))
+
+    def test_decode_each_chunk_with_margins_and_use_first_kept_language(self):
+        self.activity.chunks.return_value = [(10, 900), (1100, 2100), (2100, 2400)]
+        self.decode.side_effect = [
+            (iter([("x", 2.41)]), "zh"),
+            (iter([(" a", 2.4), ("b", 1.0)]), "en"),
+            (iter([(" c", 1.0), ("中", 1.0), ("文 ", 1.0)]), "zh"),
+        ]
+        pad = lambda audio, count: [0] * count + audio + [0] * count
+        with mock.patch.dict("sys.modules", {"numpy": SimpleNamespace(pad=pad)}), \
+                mock.patch.object(speech_backends, "_float_audio", return_value=list(range(2400))):
+            result = self.backend.transcribe_pcm16(bytes(4800), None)
+        self.assertTrue(result == speech_backends.TranscriptionResult("ab c中文", "en"))
+        self.assertEqual(self.decode.call_count, 3)
+        for call, (start, end) in zip(self.decode.call_args_list, self.activity.chunks.return_value):
+            data, language = call.args
+            self.assertIsNone(language)
+            self.assertTrue(data == pad(list(range(start, end)), 16000))
+
+    def test_requested_language_wins_and_empty_text_has_no_language(self):
+        self.activity.chunks.return_value = [(0, 1200), (1200, 2400)]
+        for compression, expected in [(2.4, ("中文", "zh")), (2.41, ("", None))]:
+            self.decode.side_effect = [([("中", compression)], "en"), ([("文", compression)], "en")]
+            with mock.patch.dict("sys.modules", {"numpy": mock.MagicMock()}):
+                result = self.backend.transcribe_pcm16(bytes(4800), "zh")
+            self.assertTrue(result == speech_backends.TranscriptionResult(*expected))
+            self.assertEqual([call.args[1] for call in self.decode.call_args_list], ["zh", "zh"])
+            self.decode.reset_mock()
 
     def test_file_validates_format_and_uses_pcm_decision(self):
         with tempfile.TemporaryDirectory() as root, mock.patch.object(self.backend, "transcribe_pcm16") as pcm:
@@ -244,14 +272,14 @@ class BackendLoadTests(unittest.TestCase):
         backend.load()
         backend.activity.load.assert_called_once_with()
         self.assertEqual(decode.call_count, 0)
-        backend.activity.span.return_value = None
+        backend.activity.chunks.return_value = []
         with mock.patch.object(speech_backends, "_float_audio", return_value=[0] * 16000) as convert:
             backend.warm_up()
             self.assertTrue(convert.call_args.args[0] == speech_backends.warm_up_pcm())
-        self.assertEqual(backend.activity.span.call_count, 1)
+        self.assertEqual(backend.activity.chunks.call_count, 1)
         self.assertEqual(len(decode.call_args.args[0]), 16000)
         self.assertEqual(decode.call_args.kwargs["language"], "en")
-        backend.activity.span.return_value = (0, 2400)
+        backend.activity.chunks.return_value = [(0, 2400)]
         with mock.patch.dict("sys.modules", {"numpy": mock.MagicMock()}):
             result = backend.transcribe_pcm16(bytes(4800), None)
         self.assertTrue(result == speech_backends.TranscriptionResult("hi", "en"))
