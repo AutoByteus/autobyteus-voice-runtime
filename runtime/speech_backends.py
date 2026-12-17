@@ -7,6 +7,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Iterable, Optional
 
+from speech_activity import SpeechActivity
+
 
 _ORIGINAL_GETADDRINFO = socket.getaddrinfo
 
@@ -29,16 +31,22 @@ def normalize_language_mode(value: Optional[str]) -> Optional[str]:
 
 
 TOO_SHORT_SECONDS = 0.15
-NO_SPEECH_ABOVE = 0.65
+MODEL_MARGIN_SECONDS = 1.0
 REPETITION_ABOVE = 2.4
 
 
-def spoken_text(segments: Iterable[tuple[str, float, float]]) -> str:
+Segments = Iterable[tuple[str, float]]
+
+
+def spoken_text(segments: Segments) -> str:
     """Whisper supplies its own word spacing, including across segments."""
-    return "".join(
-        text for text, no_speech, compression in segments
-        if no_speech <= NO_SPEECH_ABOVE and compression <= REPETITION_ABOVE
-    ).strip()
+    return "".join(text for text, compression in segments if compression <= REPETITION_ABOVE).strip()
+
+
+def _float_audio(pcm: bytes):
+    import numpy as np
+
+    return np.frombuffer(pcm, dtype="<i2").astype(np.float32) / 32768.0
 
 
 @dataclass
@@ -48,28 +56,60 @@ class TranscriptionResult:
 
 
 class Backend:
+    def __init__(self, model_path: str, activity: SpeechActivity):
+        self.model_path = model_path
+        self.activity = activity
+
     def load(self) -> None:
-        raise NotImplementedError
+        self.activity.load()
+        self._load_model()
 
     def unload(self) -> None:
-        raise NotImplementedError
+        self._unload_model()
+        self.activity.unload()
+
+    def warm_up(self) -> None:
+        # The tone is not speech. Exercise both engines independently, including lazy decoding.
+        tone = _float_audio(warm_up_pcm())
+        self.activity.span(tone)
+        segments, _ = self._transcribe_audio(tone, "en")
+        for _ in segments:
+            pass
 
     def transcribe_pcm16(self, pcm: bytes, language_mode: Optional[str]) -> TranscriptionResult:
         if len(pcm) < TOO_SHORT_SECONDS * 32000:
             return TranscriptionResult("", None)
 
+        audio = _float_audio(pcm)
+        span = self.activity.span(audio)
+        if span is None:
+            return TranscriptionResult("", None)
+
         import numpy as np
 
-        audio = np.frombuffer(pcm, dtype="<i2").astype(np.float32) / 32768.0
-        return self._transcribe_audio(audio, language_mode)
+        start, end = span
+        padded = np.pad(audio[start:end], int(MODEL_MARGIN_SECONDS * 16000))
+        segments, language = self._transcribe_audio(padded, language_mode)
+        text = spoken_text(segments)
+        return TranscriptionResult(text, language if text else None)
 
     def transcribe_file(self, audio_path: str, language_mode: Optional[str]) -> TranscriptionResult:
-        with wave.open(audio_path, "rb") as wav:
-            if wav.getnframes() < TOO_SHORT_SECONDS * wav.getframerate():
-                return TranscriptionResult("", None)
-        return self._transcribe_audio(audio_path, language_mode)
+        try:
+            with wave.open(audio_path, "rb") as wav:
+                if (wav.getframerate(), wav.getnchannels(), wav.getsampwidth()) != (16000, 1, 2):
+                    raise ValueError("Expected a 16 kHz mono PCM16 WAV.")
+                pcm = wav.readframes(wav.getnframes())
+        except (wave.Error, EOFError) as error:
+            raise ValueError("Expected a 16 kHz mono PCM16 WAV.") from error
+        return self.transcribe_pcm16(pcm, language_mode)
 
-    def _transcribe_audio(self, audio: Any, language_mode: Optional[str]) -> TranscriptionResult:
+    def _load_model(self) -> None:
+        raise NotImplementedError
+
+    def _unload_model(self) -> None:
+        raise NotImplementedError
+
+    def _transcribe_audio(self, audio: Any, language_mode: Optional[str]) -> tuple[Segments, Optional[str]]:
         raise NotImplementedError
 
 
@@ -92,19 +132,15 @@ def prepare_model_install(model_path: str, model_source_repo: str, model_source_
 
 
 class MlxBackend(Backend):
-    def __init__(self, model_path: str):
-        self.model_path = model_path
-        self._transcribe = None
+    def _load_model(self) -> None:
+        import mlx.core as mx
+        from mlx_whisper.transcribe import ModelHolder, transcribe
 
-    def load(self) -> None:
-        # mlx-whisper loads the model inside its first `transcribe` call (its own cache, keyed by the model path);
-        # the warm-up transcription is that call, so requests after it reuse the loaded model.
-        from mlx_whisper import transcribe  # type: ignore
-
+        # Populate the same cache mlx-whisper 0.4.3 consults on every decode.
+        ModelHolder.get_model(self.model_path, mx.float16)
         self._transcribe = transcribe
 
-    def unload(self) -> None:
-        # mlx-whisper 0.4.3 holds the weights outside the transcribe function.
+    def _unload_model(self) -> None:
         import gc
         import mlx.core as mx
         from mlx_whisper.transcribe import ModelHolder
@@ -114,53 +150,35 @@ class MlxBackend(Backend):
         gc.collect()
         mx.clear_cache()
 
-    def _transcribe_audio(self, audio: Any, language_mode: Optional[str]) -> TranscriptionResult:
-        transcribe = self._transcribe
-        kwargs: dict[str, Any] = {
-            "path_or_hf_repo": self.model_path,
-        }
-        if language_mode:
-            kwargs["language"] = language_mode
-        result = transcribe(audio, **kwargs)
-        text = spoken_text(
-            (s["text"], s["no_speech_prob"], s["compression_ratio"]) for s in result["segments"]
+    def _transcribe_audio(self, audio: Any, language_mode: Optional[str]) -> tuple[Segments, Optional[str]]:
+        result = self._transcribe(
+            audio, path_or_hf_repo=self.model_path, language=language_mode, condition_on_previous_text=False,
         )
-        return TranscriptionResult(text, result.get("language") if text else None)
+        segments = ((s["text"], s["compression_ratio"]) for s in result["segments"])
+        return segments, result.get("language")
 
 
 class FasterWhisperBackend(Backend):
-    def __init__(self, model_path: str):
-        self.model_path = model_path
+    def _load_model(self) -> None:
+        from faster_whisper import WhisperModel
+
+        self._model = WhisperModel(self.model_path, device="cpu", compute_type="int8")
+
+    def _unload_model(self) -> None:
         self._model = None
 
-    def load(self) -> None:
-        from faster_whisper import WhisperModel  # type: ignore
-
-        self._model = WhisperModel(
-            self.model_path,
-            device="cpu",
-            compute_type="int8",
-        )
-
-    def unload(self) -> None:
-        self._model = None
-
-    def _transcribe_audio(self, audio: Any, language_mode: Optional[str]) -> TranscriptionResult:
+    def _transcribe_audio(self, audio: Any, language_mode: Optional[str]) -> tuple[Segments, Optional[str]]:
         segments, info = self._model.transcribe(
-            audio,
-            language=language_mode,
-            beam_size=1,
-            condition_on_previous_text=False,
+            audio, language=language_mode, beam_size=1, condition_on_previous_text=False,
         )
-        text = spoken_text((s.text, s.no_speech_prob, s.compression_ratio) for s in segments)
-        return TranscriptionResult(text, info.language if text else None)
+        return ((s.text, s.compression_ratio) for s in segments), info.language
 
 
 def build_backend(kind: str, model_path: str) -> Backend:
     if kind == "mlx":
-        return MlxBackend(model_path)
+        return MlxBackend(model_path, SpeechActivity())
     if kind == "faster-whisper":
-        return FasterWhisperBackend(model_path)
+        return FasterWhisperBackend(model_path, SpeechActivity())
     raise ValueError(f"Unsupported backend kind: {kind}")
 
 
@@ -174,13 +192,3 @@ def warm_up_pcm() -> bytes:
     sample_rate = 16000
     samples = (int(10000 * math.sin(2.0 * math.pi * 440.0 * index / sample_rate)) for index in range(sample_rate))
     return b"".join(struct.pack("<h", sample) for sample in samples)
-
-
-def write_warm_up_clip(directory: str) -> str:
-    path = str(Path(directory) / "warm-up.wav")
-    with wave.open(path, "wb") as wav_file:
-        wav_file.setnchannels(1)
-        wav_file.setsampwidth(2)
-        wav_file.setframerate(16000)
-        wav_file.writeframes(warm_up_pcm())
-    return path

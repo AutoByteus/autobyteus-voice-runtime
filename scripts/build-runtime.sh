@@ -46,9 +46,10 @@ STAGING_DIR="$BUILD_DIR/staging"
 rm -rf "$BUILD_DIR"
 mkdir -p "$STAGING_DIR/bin"
 
-for module in voice_input_worker speech_backends transcription_service transcription_server prepare_guard run_pip_ipv4; do
+for module in voice_input_worker speech_backends speech_activity transcription_service transcription_server prepare_guard run_pip_ipv4; do
   cp "$PROJECT_ROOT/runtime/$module.py" "$STAGING_DIR/"
 done
+cp "$PROJECT_ROOT/runtime/silero_vad_v6.onnx" "$PROJECT_ROOT/runtime/THIRD_PARTY_NOTICES.md" "$STAGING_DIR/"
 cp "$PROJECT_ROOT/runtime/requirements-mlx.txt" "$STAGING_DIR/requirements-mlx.txt"
 cp "$PROJECT_ROOT/runtime/requirements-faster-whisper.txt" "$STAGING_DIR/requirements-faster-whisper.txt"
 

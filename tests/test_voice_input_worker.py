@@ -71,36 +71,29 @@ def run_serve(backend_kind: str, model_path: str, stdin_text: str = "") -> tuple
     return code, messages, stderr.getvalue()
 
 
-class RecordingBackend(speech_backends.Backend):
-    """A stand-in backend: records the start's order and the warm-up clip it was given."""
+class RecordingBackend:
+    """A stand-in backend: records load, warm-up, and request order."""
 
     def __init__(self, events: list, fail_with: Optional[Exception] = None, warn: Optional[str] = None):
         self.events = events
         self.fail_with = fail_with
         self.warn = warn
-        self.clip_path: Optional[str] = None
-        self.clip_facts: dict = {}
 
     def load(self) -> None:
         self.events.append("load")
         if self.warn:
             warnings.warn(self.warn)
 
-    def transcribe_file(self, audio_path, language_mode):
-        if self.clip_path is not None:
-            self.events.append(("transcribe", audio_path, language_mode))
-            if Path(audio_path).name == "silence.wav":
-                return speech_backends.TranscriptionResult("", None)
-            return speech_backends.TranscriptionResult(text="hello", detected_language="en")
+    def warm_up(self):
         self.events.append("warm-up")
-        self.clip_path = audio_path
-        with wave.open(audio_path, "rb") as wav_file:
-            self.clip_facts = {
-                "channels": wav_file.getnchannels(), "width": wav_file.getsampwidth(),
-                "rate": wav_file.getframerate(), "frames": wav_file.getnframes(),
-            }
         if self.fail_with:
             raise self.fail_with
+
+    def transcribe_file(self, audio_path, language_mode):
+        self.events.append(("transcribe", audio_path, language_mode))
+        if Path(audio_path).name == "silence.wav":
+            return speech_backends.TranscriptionResult("", None)
+        return speech_backends.TranscriptionResult(text="hello", detected_language="en")
 
 
 class WorkerStartTests(unittest.TestCase):
@@ -137,14 +130,7 @@ class WorkerStartTests(unittest.TestCase):
         self.assertEqual(events, [("build", "mlx", self.model_path), "load", "warm-up", ("emit", "ready")])
         self.assertEqual(stderr, "")
 
-    def test_warm_up_clip_is_a_one_second_wav_removed_after_the_start(self) -> None:
-        backend = RecordingBackend([])
-        self.serve_with(backend)
-        self.assertEqual(backend.clip_facts, {"channels": 1, "width": 2, "rate": 16000, "frames": 16000})
-        self.assertIsNotNone(backend.clip_path)
-        self.assertFalse(Path(backend.clip_path).exists())
-
-    def test_failed_load_writes_no_ready_one_stderr_line_and_exits_1(self) -> None:
+    def test_failed_warm_up_writes_no_ready_one_stderr_line_and_exits_1(self) -> None:
         events: list = []
         backend = RecordingBackend(events, fail_with=RuntimeError("Unsupported model binary version.\nSecond line"))
         code, messages, stderr = self.serve_with(backend, stdin_text='{"type":"transcribe-file","requestId":"r0"}\n',
@@ -154,7 +140,6 @@ class WorkerStartTests(unittest.TestCase):
         self.assertEqual(stderr, "Voice Input worker could not start the faster-whisper backend: "
                                  "RuntimeError: Unsupported model binary version. Second line\n")
         self.assertNotIn(("emit", "ready"), events)
-        self.assertFalse(Path(backend.clip_path).exists())
 
     def test_missing_model_folder_is_a_start_failure_with_its_own_reason(self) -> None:
         missing = str(Path(self._temp.name) / "missing-model")
@@ -202,114 +187,113 @@ class WorkerStartTests(unittest.TestCase):
         ])
 
 
-class BackendLoadTests(unittest.TestCase):
-    """Each backend's `load` imports its library, loads the model and really transcribes the clip (stand-in libraries)."""
-
-    def setUp(self):
-        directory = tempfile.TemporaryDirectory()
-        self.addCleanup(directory.cleanup)
-        self.warm_up = speech_backends.write_warm_up_clip(directory.name)
-        request = Path(directory.name) / "request.wav"
-        write_wav(request, [1] * 2400)
-        self.request = str(request)
-
-    def test_mlx_load_transcribes_the_clip_through_the_public_call_and_requests_reuse_it(self) -> None:
-        calls: list = []
-
-        def fake_transcribe(audio_path, **kwargs):
-            calls.append((audio_path, kwargs))
-            return {"text": "unfiltered", "language": "en", "segments": [
-                {"text": " x", "no_speech_prob": 0.77, "compression_ratio": 1.0},
-                {"text": " hi ", "no_speech_prob": 0.54, "compression_ratio": 1.0},
-            ]}
-
-        fake_mlx = ModuleType("mlx_whisper")
-        fake_mlx.transcribe = fake_transcribe  # type: ignore[attr-defined]
-        backend = speech_backends.MlxBackend("/models/whisper-small-mlx")
-        with mock.patch.dict("sys.modules", {"mlx_whisper": fake_mlx}):
-            backend.load()
-            backend.transcribe_file(self.warm_up, "en")
-        self.assertEqual(calls, [(self.warm_up, {"path_or_hf_repo": "/models/whisper-small-mlx", "language": "en"})])
-        # Requests use what `load` imported: no library import after the start.
-        with mock.patch.dict("sys.modules", {"mlx_whisper": None}):
-            result = backend.transcribe_file(self.request, None)
-        self.assertTrue(result == speech_backends.TranscriptionResult("hi", "en"))
-        self.assertEqual(calls[-1], (self.request, {"path_or_hf_repo": "/models/whisper-small-mlx"}))
-
-    def test_faster_whisper_reuses_the_model_and_consumes_segments_on_every_call(self) -> None:
-        constructed: list = []
-        transcribed: list = []
-        consumed: list = []
-
-        class FakeWhisperModel:
-            def __init__(self, model_path, **kwargs):
-                constructed.append((model_path, kwargs))
-
-            def transcribe(self, audio_path, **kwargs):
-                transcribed.append((audio_path, kwargs))
-
-                def segments():
-                    consumed.append(audio_path)
-                    yield SimpleNamespace(text=" h", no_speech_prob=0.1, compression_ratio=1.0)
-                    yield SimpleNamespace(text=" x", no_speech_prob=0.1, compression_ratio=12.5)
-                    yield SimpleNamespace(text="i ", no_speech_prob=0.1, compression_ratio=1.0)
-
-                return segments(), SimpleNamespace(language="en")
-
-        fake_fw = ModuleType("faster_whisper")
-        fake_fw.WhisperModel = FakeWhisperModel  # type: ignore[attr-defined]
-        backend = speech_backends.FasterWhisperBackend("/models/faster-whisper-small")
-        with mock.patch.dict("sys.modules", {"faster_whisper": fake_fw}):
-            backend.load()
-            backend.transcribe_file(self.warm_up, "en")
-        self.assertEqual(constructed, [("/models/faster-whisper-small", {"device": "cpu", "compute_type": "int8"})])
-        self.assertEqual(transcribed, [(self.warm_up, {
-            "language": "en", "beam_size": 1, "condition_on_previous_text": False,
-        })])
-        self.assertEqual(consumed, [self.warm_up])
-        with mock.patch.dict("sys.modules", {"faster_whisper": None}):
-            result = backend.transcribe_file(self.request, "en")
-        self.assertTrue(result == speech_backends.TranscriptionResult("hi", "en"))
-        self.assertEqual(transcribed[-1], (self.request, transcribed[0][1]))
-        self.assertEqual(consumed, [self.warm_up, self.request])
-        self.assertEqual(len(constructed), 1)
-
-
 class SpeechDecisionTests(unittest.TestCase):
-    def test_scores_keep_boundaries_and_original_spacing(self):
-        segments = [
-            (" a", 0.54, 1.0), (" x", 0.77, 1.0), (" x", 0.1, 12.5),
-            (" b", 0.65, 2.4), (" 中", 0.1, 1.0), ("文 ", 0.1, 1.0),
-        ]
+    def setUp(self):
+        self.activity = mock.Mock()
+        self.backend = speech_backends.Backend("model", self.activity)
+        patch = mock.patch.object(self.backend, "_transcribe_audio")
+        self.decode = patch.start()
+        self.addCleanup(patch.stop)
+
+    def test_only_repetition_is_filtered_and_word_spacing_is_preserved(self):
+        segments = [(" a", 1.0), (" x", 2.41), (" b", 2.4), (" 中", 1.0), ("文 ", 1.0)]
         self.assertTrue(speech_backends.spoken_text(segments) == "a b 中文")
-        self.assertFalse(speech_backends.spoken_text([("x", 0.651, 1.0), ("y", 0.1, 2.401)]))
+        self.assertFalse(speech_backends.spoken_text([("x", 12.5)]))
 
-    def test_short_pcm_and_files_skip_model_but_exactly_150_ms_reaches_it(self):
-        backend = speech_backends.Backend()
+    def test_short_pcm_skips_detection_and_no_span_skips_recognition(self):
         empty = speech_backends.TranscriptionResult("", None)
-        with tempfile.TemporaryDirectory() as root, mock.patch.object(backend, "_transcribe_audio") as transcribe:
-            path = Path(root) / "take.wav"
-            write_wav(path, [1] * 7199, 48000)
-            self.assertEqual(backend.transcribe_file(str(path), None), empty)
-            self.assertEqual(backend.transcribe_pcm16(bytes(4798), None), empty)
-            self.assertEqual(transcribe.call_count, 0)
-            write_wav(path, [1] * 7200, 48000)
-            backend.transcribe_file(str(path), None)
-            with mock.patch.dict("sys.modules", {"numpy": mock.MagicMock()}):
-                backend.transcribe_pcm16(bytes(4800), None)
-            self.assertEqual(transcribe.call_count, 2)
+        self.assertEqual(self.backend.transcribe_pcm16(bytes(4798), None), empty)
+        self.activity.span.assert_not_called()
+        self.activity.span.return_value = None
+        with mock.patch.object(speech_backends, "_float_audio", return_value=[0] * 2400):
+            self.assertEqual(self.backend.transcribe_pcm16(bytes(4800), None), empty)
+        self.assertEqual(self.activity.span.call_count, 1)
+        self.decode.assert_not_called()
 
-    def test_rejected_segments_leave_no_language_on_either_backend(self):
-        segment = {"text": "x", "no_speech_prob": 0.77, "compression_ratio": 1.0}
-        mlx = speech_backends.MlxBackend("model")
-        mlx._transcribe = mock.Mock(return_value={"segments": [segment], "language": "en"})
-        faster = speech_backends.FasterWhisperBackend("model")
-        faster._model = mock.Mock()
-        faster._model.transcribe.return_value = ([SimpleNamespace(**segment)], SimpleNamespace(language="en"))
-        with tempfile.TemporaryDirectory() as root:
-            path = speech_backends.write_warm_up_clip(root)
-            for backend in [mlx, faster]:
-                self.assertTrue(backend.transcribe_file(path, None) == speech_backends.TranscriptionResult("", None))
+    def test_decoder_gets_the_whole_span_with_one_second_of_zeros_on_each_side(self):
+        self.activity.span.return_value = (100, 2000)
+        self.decode.return_value = ([("x", 2.41)], "zh")
+        pad = lambda audio, count: [0] * count + audio + [0] * count
+        with mock.patch.dict("sys.modules", {"numpy": SimpleNamespace(pad=pad)}), \
+                mock.patch.object(speech_backends, "_float_audio", return_value=list(range(2400))):
+            result = self.backend.transcribe_pcm16(bytes(4800), "zh")
+        self.assertTrue(result == speech_backends.TranscriptionResult("", None))
+        data, language = self.decode.call_args.args
+        self.assertEqual(language, "zh")
+        self.assertEqual(len(data), 33900)
+        self.assertFalse(any(data[:16000]) or any(data[-16000:]))
+        self.assertTrue(data[16000:-16000] == list(range(100, 2000)))
+
+    def test_file_validates_format_and_uses_pcm_decision(self):
+        with tempfile.TemporaryDirectory() as root, mock.patch.object(self.backend, "transcribe_pcm16") as pcm:
+            path = Path(root) / "take.wav"
+            path.write_bytes(b"not a WAV")
+            with self.assertRaises(ValueError):
+                self.backend.transcribe_file(str(path), None)
+            write_wav(path, [1] * 2400, 48000)
+            with self.assertRaises(ValueError):
+                self.backend.transcribe_file(str(path), None)
+            pcm.assert_not_called()
+            write_wav(path, [1] * 2400)
+            self.backend.transcribe_file(str(path), "en")
+            self.assertTrue(pcm.call_args.args == (struct.pack("<h", 1) * 2400, "en"))
+
+
+class BackendLoadTests(unittest.TestCase):
+    def exercise(self, backend, decode):
+        backend.load()
+        backend.activity.load.assert_called_once_with()
+        self.assertEqual(decode.call_count, 0)
+        backend.activity.span.return_value = None
+        with mock.patch.object(speech_backends, "_float_audio", return_value=[0] * 16000) as convert:
+            backend.warm_up()
+            self.assertTrue(convert.call_args.args[0] == speech_backends.warm_up_pcm())
+        self.assertEqual(backend.activity.span.call_count, 1)
+        self.assertEqual(len(decode.call_args.args[0]), 16000)
+        self.assertEqual(decode.call_args.kwargs["language"], "en")
+        backend.activity.span.return_value = (0, 2400)
+        with mock.patch.dict("sys.modules", {"numpy": mock.MagicMock()}):
+            result = backend.transcribe_pcm16(bytes(4800), None)
+        self.assertTrue(result == speech_backends.TranscriptionResult("hi", "en"))
+        self.assertEqual(decode.call_count, 2)
+        backend.unload()
+        backend.activity.unload.assert_called_once_with()
+
+    def test_mlx_loads_once_and_decodes_segments_not_unfiltered_text(self):
+        mx, holder = mock.Mock(), mock.Mock()
+        decode = mock.Mock(return_value={"text": "unfiltered", "language": "en", "segments": [
+            {"text": " x", "compression_ratio": 12.5},
+            {"text": " hi ", "compression_ratio": 1.0},
+        ]})
+        library = SimpleNamespace(ModelHolder=holder, transcribe=decode)
+        with mock.patch.dict("sys.modules", {"mlx": SimpleNamespace(core=mx), "mlx.core": mx,
+                                             "mlx_whisper.transcribe": library}):
+            self.exercise(speech_backends.MlxBackend("model", mock.Mock()), decode)
+        holder.get_model.assert_called_once_with("model", mx.float16)
+        mx.clear_cache.assert_called_once_with()
+        self.assertEqual(decode.call_args.kwargs, {
+            "language": None, "path_or_hf_repo": "model", "condition_on_previous_text": False,
+        })
+
+    def test_faster_whisper_reuses_the_model_and_consumes_lazy_warm_up(self):
+        consumed = []
+
+        def segments():
+            consumed.append(True)
+            yield SimpleNamespace(text=" h", compression_ratio=1.0)
+            yield SimpleNamespace(text=" x", compression_ratio=12.5)
+            yield SimpleNamespace(text="i ", compression_ratio=1.0)
+
+        library = mock.Mock()
+        decode = library.WhisperModel.return_value.transcribe
+        decode.side_effect = lambda *a, **kw: (segments(), SimpleNamespace(language="en"))
+        with mock.patch.dict("sys.modules", {"faster_whisper": library}):
+            self.exercise(speech_backends.FasterWhisperBackend("model", mock.Mock()), decode)
+        library.WhisperModel.assert_called_once_with("model", device="cpu", compute_type="int8")
+        self.assertEqual(len(consumed), 2)
+        self.assertEqual(decode.call_args.kwargs, {
+            "language": None, "beam_size": 1, "condition_on_previous_text": False,
+        })
 
 
 class StartFailureProcessTests(unittest.TestCase):

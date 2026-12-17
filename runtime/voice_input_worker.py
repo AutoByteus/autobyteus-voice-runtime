@@ -4,14 +4,13 @@ import json
 import os
 import re
 import sys
-import tempfile
 import traceback
 import warnings
 from pathlib import Path
 from typing import Any
 
 from speech_backends import (Backend, ModelFolderNotFoundError, build_backend,
-                             normalize_language_mode, prepare_model_install, write_warm_up_clip)
+                             normalize_language_mode, prepare_model_install)
 
 
 def start_backend(kind: str, model_path: str) -> Backend:
@@ -22,9 +21,8 @@ def start_backend(kind: str, model_path: str) -> Backend:
     # failure text callers show).
     warnings.filterwarnings("ignore", message="urllib3 v2 only supports OpenSSL")
     backend = build_backend(kind, model_path)
-    with tempfile.TemporaryDirectory(prefix="voice-input-warm-up-") as directory:
-        backend.load()
-        backend.transcribe_file(write_warm_up_clip(directory), "en")
+    backend.load()
+    backend.warm_up()
     return backend
 
 

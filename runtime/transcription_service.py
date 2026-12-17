@@ -2,7 +2,7 @@
 from collections import deque
 from threading import Condition
 
-from speech_backends import normalize_language_mode, warm_up_pcm
+from speech_backends import normalize_language_mode
 
 
 class Busy(Exception):
@@ -23,7 +23,7 @@ class TranscriptionService:
     def _load(self):
         if not self.loaded:
             self.backend.load()
-            self.backend.transcribe_pcm16(warm_up_pcm(), "en")
+            self.backend.warm_up()
             self.loaded = True
 
     def _schedule_release(self):

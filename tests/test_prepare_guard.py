@@ -1,3 +1,4 @@
+import hashlib
 import os
 from pathlib import Path
 import shutil
@@ -17,13 +18,64 @@ class GuardTests(unittest.TestCase):
         shutil.copy(runtime / "prepare_guard.py", self.root)
         (self.root / ".venv/bin").mkdir(parents=True)
         (self.root / ".venv/bin/python").symlink_to(sys.executable)
-        (self.root / ".venv/.bootstrap-complete").touch()
+        self.requirements = self.root / "requirements-mlx.txt"
+        self.requirements.write_text("test-package")
+        self.digest = hashlib.sha256(self.requirements.read_bytes()).hexdigest()
+        self.stamp = self.root / ".venv/.bootstrap-complete"
+        self.stamp.write_text(self.digest)
+        self.installs = self.root / "installs"
+        (self.root / "run_pip_ipv4.py").write_text("""
+from pathlib import Path
+import sys, time
+root = Path(__file__).parent
+assert sys.argv[1:] == ["install", "--requirement", str(root / "requirements-mlx.txt")]
+with (root / "installs").open("a") as log:
+    print("install", file=log)
+if (root / "fail").exists():
+    sys.exit(1)
+time.sleep(0.2)
+""")
         (self.root / "voice_input_worker.py").write_text("""
 import os, sys, time
 print(os.getpid(), file=sys.stderr, flush=True)
 if sys.argv[-1] == 'wait':
     time.sleep(20)
 """)
+
+    def bootstrap(self):
+        proc = subprocess.Popen([sys.executable, self.root / "prepare_guard.py", "bootstrap", "--backend", "mlx"],
+                                stderr=subprocess.PIPE, text=True)
+        self.addCleanup(proc.__exit__, None, None, None)
+        return proc
+
+    def test_missing_empty_and_different_stamps_install_once_each(self):
+        for index, old in enumerate([None, "", "0" * 64], 1):
+            if old is None:
+                self.stamp.unlink()
+            else:
+                self.stamp.write_text(old)
+            self.assertEqual(self.bootstrap().wait(5), 0)
+            self.assertEqual(self.stamp.read_text(), self.digest)
+            self.assertEqual(self.bootstrap().wait(5), 0)
+            self.assertEqual(len(self.installs.read_text().splitlines()), index)
+
+    def test_failed_install_keeps_mismatch_and_retry_refreshes(self):
+        self.stamp.write_text("")
+        marker = self.root / "fail"
+        marker.touch()
+        self.assertNotEqual(self.bootstrap().wait(5), 0)
+        self.assertEqual(self.stamp.read_text(), "")
+        marker.unlink()
+        self.assertEqual(self.bootstrap().wait(5), 0)
+        self.assertEqual(self.stamp.read_text(), self.digest)
+
+    def test_two_concurrent_bootstraps_install_changed_requirements_only_once(self):
+        self.requirements.write_text("changed")
+        first, second = self.bootstrap(), self.bootstrap()
+        self.assertEqual(first.wait(5), 0)
+        self.assertEqual(second.wait(5), 0)
+        self.assertEqual(self.installs.read_text().splitlines(), ["install"])
+        self.assertEqual(self.stamp.read_text(), hashlib.sha256(b"changed").hexdigest())
 
     def launch(self, mode):
         proc = subprocess.Popen([sys.executable, self.root / "prepare_guard.py", "prepare",

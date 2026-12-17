@@ -15,12 +15,12 @@ has a different architecture and keeps its own design notes.
 
 - **Release bundle** (`scripts/build-runtime.sh`, `metadata/runtime-assets.json`):
   one archive per platform and architecture holding the launcher, the worker and
-  the backend's `requirements-*.txt`. No Python packages and no model are in the
-  bundle. Darwin arm64 uses the MLX backend (`mlx-whisper`); darwin x64, linux x64
+  the backend's `requirements-*.txt`, the detector module, Silero ONNX model and
+  `THIRD_PARTY_NOTICES.md`. No Python packages or Whisper weights are bundled.
+  Darwin arm64 uses the MLX backend (`mlx-whisper`); darwin x64, linux x64
   and win32 x64 use `faster-whisper`.
-- **Launcher** (`runtime/voice-input-worker.sh`, `.cmd`): finds a Python, creates
-  `.venv` beside the bundle and pip-installs the backend's requirements on first
-  start, then runs the worker with the same arguments.
+- **Launcher** (`runtime/voice-input-worker.sh`, `.cmd`): finds a Python,
+  delegates creating or refreshing `.venv` to `prepare_guard.py`, then runs the worker with the same arguments.
 - **Worker** (`runtime/voice_input_worker.py`): `prepare` downloads a model into a
   folder; `serve` starts one backend for one model folder and answers
   transcription requests over stdin/stdout. Each backend class in `speech_backends.py` owns its library
@@ -44,8 +44,8 @@ service and the Voice Input extension). Callers depend on it; change it only by
 adding, never by renaming or removing.
 
 - `serve --backend <mlx|faster-whisper> --model-path <folder>`.
-- Start: the worker loads its model and runs one transcription of a short
-  generated clip through the same call real requests use. Only then does it
+- Start: the worker loads its model and detector, then warms each directly with
+  the same short generated tone. The tone bypasses the speech decision. Only then does it
   write `{"type":"ready","backendKind":"<backend>"}` on stdout. `ready` means
   the worker can transcribe now; the first request after it pays no load cost.
 - A start that fails writes no `ready`, writes one line to stderr
@@ -54,10 +54,11 @@ adding, never by renaming or removing.
 - Requests, one JSON object per stdin line:
   `{"type":"transcribe-file","requestId","audioPath","languageMode"}`; replies,
   one per line: `{"requestId","ok","text","detectedLanguage","noSpeech","error"}`.
-  Audio under 0.15 s is dropped without running the model. Model segments scored as
-  non-speech (`no_speech_prob` > 0.65) or looping (`compression_ratio` > 2.4) are
-  dropped. Empty text means `noSpeech: true`. A request that fails is answered
-  `ok: false` with the error; the worker keeps serving.
+  The file must be a 16 kHz mono PCM16 WAV. Audio under 0.15 s, or audio in which
+  Silero VAD finds no speech, is answered empty without the model. Otherwise the model
+  hears the first-to-last speech span with 1 s of silence on each side, without conditioning
+  on previous text. Looping segments (`compression_ratio` > 2.4) are dropped. Empty text means
+  `noSpeech: true`. A request that fails is answered `ok: false` with the error; the worker keeps serving.
 
 ## HTTP and preparation
 
@@ -68,14 +69,17 @@ adding, never by renaming or removing.
   one JSON line with type listening and port after PCM warm-up. It exits on SIGTERM or stdin EOF.
 - `transcription_service.py` serializes calls in arrival order, controls admission and idle unload.
   `Backend` owns the no-speech rule above, shared by both libraries and both entry points.
-  Its thresholds are measured on whisper-small. On any model change, repeat the normal-level
-  speech and noise sweeps (autobyteus-876 AC-001 and AC-002) on both backends.
-  File and PCM entries warm through the respective call;
-  PCM passes a float32 array to the library. Each backend owns releasing its model and cache.
+  `SpeechActivity` runs the bundled Silero VAD v6 model on the CPU. Its ONNX session and
+  the transcription model load and unload together. On any model or detector change,
+  repeat the speech and noise sweeps (autobyteus-876 AC-001 and AC-002) on both backends.
+  Both entries pass a 16 kHz float32 array to the library.
 - Launchers dispatch prepare with --lock-file to `prepare_guard.py` on the system Python before
   bootstrap. Its OS lock covers both environment bootstrap and model download. EOF cancels its
   child, including during bootstrap. The other commands use the same bootstrap before the worker.
-  The stamp assumes identical requirements on overlay upgrades.
+  Only `prepare_guard.bootstrap` reads or writes the stamp. Under `.venv.lock`, it creates
+  the venv if missing, then installs into it when `.venv/.bootstrap-complete` does not hold
+  the SHA-256 of the current backend requirements file. Only a successful install writes
+  the hash. An empty stamp therefore refreshes the venv on the first Update.
 
 ## Conventions
 

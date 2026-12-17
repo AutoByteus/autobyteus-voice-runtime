@@ -126,7 +126,8 @@ class Backend:
     def load(self):
         import handle_probe
         del sys.modules["handle_probe"]
-    def transcribe_pcm16(self, *args, **kwargs): pass
+    def warm_up(self): pass
+    def transcribe_pcm16(self, data, language): pass
     def unload(self): pass
 
 ended = threading.Event()
@@ -154,9 +155,26 @@ assert ended.wait(4)
 
     def test_pipe_eof_during_and_after_warm_up(self):
         with tempfile.TemporaryDirectory() as root:
-            Path(root, "mlx_whisper.py").write_text("""
+            # Stand-ins for the loaded detector and MLX; keep the real launcher entry point.
+            Path(root, "sitecustomize.py").write_text("""
+import sys
+from unittest.mock import Mock
+sys.modules["speech_activity"] = Mock()
+sys.modules["mlx"] = Mock()
+sys.modules["mlx.core"] = Mock()
+""")
+            Path(root, "mlx_whisper").mkdir()
+            Path(root, "mlx_whisper/__init__.py").touch()
+            Path(root, "mlx_whisper/transcribe.py").write_text("""
+import os, sys, time
+class ModelHolder:
+    @staticmethod
+    def get_model(path, dtype): pass
 def transcribe(data, **options):
     assert len(data) == 16000
+    if os.environ.get("PAUSE_WARM_UP"):
+        print("warming", file=sys.stderr, flush=True)
+        time.sleep(.5)
     return {"segments": []}
 """)
             Path(root, "numpy.py").write_text("""
@@ -180,13 +198,7 @@ def frombuffer(data, dtype):
                 self.assertGreater(listening["port"], 0)
                 self.assertEqual(child.communicate(timeout=4), ("", ""))
                 self.assertEqual(child.returncode, 0)
-            Path(root, "mlx_whisper.py").write_text("""
-import sys, time
-def transcribe(data, **options):
-    print("warming", file=sys.stderr, flush=True)
-    time.sleep(.5)
-    return {"segments": []}
-""")
+            env["PAUSE_WARM_UP"] = "1"
             with subprocess.Popen(cmd + ["127.0.0.1", "--port", "0"], env=env, stdin=subprocess.PIPE,
                                   stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as child:
                 self.assertEqual(child.stderr.readline().strip(), "warming")

@@ -25,7 +25,7 @@ class ServiceTests(unittest.TestCase):
         cycle = struct.pack("<h", level) * 40 + struct.pack("<h", -level) * 40
         pause = bytes(24000 * 2)
         pcm = pause + cycle * 400 + pause
-        self.backend.transcribe_pcm16.reset_mock()  # exclude warm-up
+        self.backend.warm_up.assert_called_once_with()
         self.service.transcribe(pcm, "en")
         self.assertEqual(self.backend.transcribe_pcm16.call_count, 1)
         data, language = self.backend.transcribe_pcm16.call_args.args
@@ -44,6 +44,7 @@ class ServiceTests(unittest.TestCase):
         data = warm_up_pcm()
         self.service.transcribe(data, "zh")
         self.assertEqual(self.backend.load.call_count, 2)
+        self.assertEqual(self.backend.warm_up.call_count, 2)
         self.assertTrue(self.backend.transcribe_pcm16.call_args.args == (data, "zh"))
         self.service.transcribe(data, "de")
         self.assertTrue(self.backend.transcribe_pcm16.call_args.args == (data, None))

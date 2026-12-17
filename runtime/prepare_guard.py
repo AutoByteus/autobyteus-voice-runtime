@@ -1,6 +1,7 @@
 """Launcher bootstrap and exclusive, parent-bound model preparation."""
 import argparse
 import errno
+import hashlib
 import os
 from pathlib import Path
 import signal
@@ -58,13 +59,20 @@ def run(command, stopped):
 
 
 def bootstrap(backend, stopped):
-    if not PYTHON.exists() or not STAMP.exists():
+    # Starts and Update share this lock. Only guarded prepare also holds the model lock.
+    with (ENV.parent / ".venv.lock").open("a+b") as lock:
+        acquire(lock, stopped)
         requirements = ROOT / f"requirements-{backend}.txt"
         if not requirements.is_file():
             raise FileNotFoundError(f"Missing requirements file: {requirements}")
-        run([sys.executable, "-m", "venv", ENV], stopped)
+        digest = hashlib.sha256(requirements.read_bytes()).hexdigest()
+        if not PYTHON.exists():
+            STAMP.unlink(missing_ok=True)
+            run([sys.executable, "-m", "venv", ENV], stopped)
+        elif STAMP.is_file() and STAMP.read_text() == digest:
+            return
         run([PYTHON, ROOT / "run_pip_ipv4.py", "install", "--requirement", requirements], stopped)
-        STAMP.touch()
+        STAMP.write_text(digest)
 
 
 def main():
