@@ -195,10 +195,47 @@ class SpeechDecisionTests(unittest.TestCase):
         self.decode = patch.start()
         self.addCleanup(patch.stop)
 
-    def test_only_repetition_is_filtered_and_word_spacing_is_preserved(self):
-        segments = [(" a", 1.0), (" x", 2.41), (" b", 2.4), (" 中", 1.0), ("文 ", 1.0)]
-        self.assertTrue(speech_backends.spoken_text(segments) == "a b 中文")
-        self.assertFalse(speech_backends.spoken_text([("x", 12.5)]))
+    def test_repetition_filter_preserves_word_spacing(self):
+        chunks = [[(" a", 1.0, 0), (" x", 2.41, 0), (" b", 2.4, 0)], [(" 中", 1.0, 0), ("文 ", 1.0, 0)]]
+        self.assertTrue(speech_backends.spoken_text(chunks) == "a b 中文")
+        self.assertFalse(speech_backends.spoken_text([[("x", 12.5, 0)]]))
+
+    def test_restart_can_repeat_words_from_several_segments(self):
+        segments = [(" from yesterday's", 1.0, 0), (" meeting?", 1.0, 0), (" Yesterday's meeting.", 2.4, 2400)]
+        self.assertTrue(speech_backends.spoken_text([segments]) == "from yesterday's meeting?")
+
+    def test_partial_repeat_keeps_the_original_continuation_and_spacing(self):
+        before = " Please send the slides from yesterday's meeting?"
+        for repeated, expected in [
+            (" yesterday's meeting. Next we test.", " Next we test."),
+            (" the slides from yesterday's meeting? The weather", " The weather"),
+        ]:
+            self.assertTrue(speech_backends.repeated_head(before, repeated) == expected)
+        chinese = "请发送昨天的会议记录。"
+        self.assertTrue(speech_backends.repeated_head(chinese, "昨天的会议记录。") == "")
+        self.assertTrue(speech_backends.repeated_head(chinese, "昨天的会议记录，下一步是测试。") == "下一步是测试。")
+
+    def test_longest_match_and_six_normalized_letters_or_digits(self):
+        trim = speech_backends.repeated_head
+        self.assertTrue(trim(" abc123 abc123", " ＡＢＣ１２３ abc-123. Go!") == " Go!")
+        self.assertTrue(trim(" office", " oﬃce: Ｄone!") == " Ｄone!")
+        self.assertTrue(trim(" abcdef", " abcdeﬃ.") == " abcdeﬃ.")
+        self.assertTrue(trim(" résumé", " résumé, Next") == " Next")
+        self.assertTrue(trim(" a b c 12", " a-b-c-12.") == " a-b-c-12.")
+        self.assertTrue(trim(" was outstanding", " standing ovation") == " standing ovation")
+
+    def test_keep_repeats_in_one_window_or_across_chunks(self):
+        a = (" repeat", 1.0, 0)
+        b = (" repeat", 1.0, 123)
+        self.assertTrue(speech_backends.spoken_text([[a, a], [b]]) == "repeat repeat repeat")
+
+    def test_dropped_segment_is_not_in_the_text_but_still_marks_its_window(self):
+        first = (" repeat", 1.0, 0)
+        dropped = (" elsewhere", 2.41, 120)
+        same = (" repeat", 1.0, 120)
+        later = (" repeat", 1.0, 240)
+        self.assertTrue(speech_backends.spoken_text([[first, dropped, same]]) == "repeat repeat")
+        self.assertTrue(speech_backends.spoken_text([[first, dropped, later]]) == "repeat")
 
     def test_short_pcm_skips_detection_and_no_chunks_skip_recognition(self):
         empty = speech_backends.TranscriptionResult("", None)
@@ -212,7 +249,7 @@ class SpeechDecisionTests(unittest.TestCase):
 
     def test_decoder_gets_one_chunk_with_one_second_of_zeros_on_each_side(self):
         self.activity.chunks.return_value = [(100, 2000)]
-        self.decode.return_value = ([("x", 2.41)], "zh")
+        self.decode.return_value = ([("x", 2.41, 0)], "zh")
         pad = lambda audio, count: [0] * count + audio + [0] * count
         with mock.patch.dict("sys.modules", {"numpy": SimpleNamespace(pad=pad)}), \
                 mock.patch.object(speech_backends, "_float_audio", return_value=list(range(2400))):
@@ -227,9 +264,9 @@ class SpeechDecisionTests(unittest.TestCase):
     def test_decode_each_chunk_with_margins_and_use_first_kept_language(self):
         self.activity.chunks.return_value = [(10, 900), (1100, 2100), (2100, 2400)]
         self.decode.side_effect = [
-            (iter([("x", 2.41)]), "zh"),
-            (iter([(" a", 2.4), ("b", 1.0)]), "en"),
-            (iter([(" c", 1.0), ("中", 1.0), ("文 ", 1.0)]), "zh"),
+            (iter([("x", 2.41, 0)]), "zh"),
+            (iter([(" a", 2.4, 0), ("b", 1.0, 0)]), "en"),
+            (iter([(" c", 1.0, 0), ("中", 1.0, 0), ("文 ", 1.0, 0)]), "zh"),
         ]
         pad = lambda audio, count: [0] * count + audio + [0] * count
         with mock.patch.dict("sys.modules", {"numpy": SimpleNamespace(pad=pad)}), \
@@ -245,7 +282,7 @@ class SpeechDecisionTests(unittest.TestCase):
     def test_requested_language_wins_and_empty_text_has_no_language(self):
         self.activity.chunks.return_value = [(0, 1200), (1200, 2400)]
         for compression, expected in [(2.4, ("中文", "zh")), (2.41, ("", None))]:
-            self.decode.side_effect = [([("中", compression)], "en"), ([("文", compression)], "en")]
+            self.decode.side_effect = [([("中", compression, 0)], "en"), ([("文", compression, 0)], "en")]
             with mock.patch.dict("sys.modules", {"numpy": mock.MagicMock()}):
                 result = self.backend.transcribe_pcm16(bytes(4800), "zh")
             self.assertTrue(result == speech_backends.TranscriptionResult(*expected))
@@ -282,7 +319,7 @@ class BackendLoadTests(unittest.TestCase):
         backend.activity.chunks.return_value = [(0, 2400)]
         with mock.patch.dict("sys.modules", {"numpy": mock.MagicMock()}):
             result = backend.transcribe_pcm16(bytes(4800), None)
-        self.assertTrue(result == speech_backends.TranscriptionResult("hi", "en"))
+        self.assertTrue(result == speech_backends.TranscriptionResult("testing", "en"))
         self.assertEqual(decode.call_count, 2)
         backend.unload()
         backend.activity.unload.assert_called_once_with()
@@ -290,8 +327,9 @@ class BackendLoadTests(unittest.TestCase):
     def test_mlx_loads_once_and_decodes_segments_not_unfiltered_text(self):
         mx, holder = mock.Mock(), mock.Mock()
         decode = mock.Mock(return_value={"text": "unfiltered", "language": "en", "segments": [
-            {"text": " x", "compression_ratio": 12.5},
-            {"text": " hi ", "compression_ratio": 1.0},
+            {"text": " x", "compression_ratio": 12.5, "seek": 0},
+            {"text": " testing", "compression_ratio": 1.0, "seek": 0},
+            {"text": " testing.", "compression_ratio": 1.0, "seek": 200},
         ]})
         library = SimpleNamespace(ModelHolder=holder, transcribe=decode)
         with mock.patch.dict("sys.modules", {"mlx": SimpleNamespace(core=mx), "mlx.core": mx,
@@ -308,9 +346,10 @@ class BackendLoadTests(unittest.TestCase):
 
         def segments():
             consumed.append(True)
-            yield SimpleNamespace(text=" h", compression_ratio=1.0)
-            yield SimpleNamespace(text=" x", compression_ratio=12.5)
-            yield SimpleNamespace(text="i ", compression_ratio=1.0)
+            yield SimpleNamespace(text=" test", compression_ratio=1.0, seek=0)
+            yield SimpleNamespace(text=" x", compression_ratio=12.5, seek=0)
+            yield SimpleNamespace(text="ing", compression_ratio=1.0, seek=0)
+            yield SimpleNamespace(text=" testing.", compression_ratio=1.0, seek=200)
 
         library = mock.Mock()
         decode = library.WhisperModel.return_value.transcribe

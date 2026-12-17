@@ -2,6 +2,7 @@ import math
 import shutil
 import socket
 import struct
+import unicodedata
 import wave
 from dataclasses import dataclass
 from pathlib import Path
@@ -33,20 +34,68 @@ def normalize_language_mode(value: Optional[str]) -> Optional[str]:
 TOO_SHORT_SECONDS = 0.15
 MODEL_MARGIN_SECONDS = 1.0
 REPETITION_ABOVE = 2.4
+MIN_REPEATED_CHARS = 6
 
-
-Segment = tuple[str, float]
+Segment = tuple[str, float, int]  # text, compression ratio, decoding window (seek)
 Segments = Iterable[Segment]
 
 
 def _keep(segment: Segment) -> bool:
-    _, compression = segment
+    _, compression, _ = segment
     return compression <= REPETITION_ABOVE
 
 
-def spoken_text(segments: Segments) -> str:
-    """Whisper supplies its own word spacing, including across segments."""
-    return "".join(text for text, _ in filter(_keep, segments)).strip()
+def _letters(text: str) -> str:
+    return "".join(c for c in unicodedata.normalize("NFKC", text).lower() if c.isalnum())
+
+
+def repeated_head(before: str, text: str) -> str:
+    """Remove only a restarted window's longest overlap with this chunk."""
+    normalized = unicodedata.normalize("NFKC", before).lower()
+    positions = [i for i, c in enumerate(normalized) if c.isalnum()]
+    tail = "".join(normalized[i] for i in positions)
+    head = _letters(text)
+    spaced = any(c.isspace() for c in before + text)
+    for size in range(min(len(tail), len(head)), MIN_REPEATED_CHARS - 1, -1):
+        if not tail.endswith(head[:size]):
+            continue
+        start = positions[-size]
+        if spaced and start and normalized[start - 1].isalnum():
+            continue
+
+        return _after_prefix(text, head[:size])
+    return text
+
+
+def _after_prefix(text: str, prefix: str) -> str:
+    # NFKC can expand or combine characters. Map a confirmed overlap back to
+    # the original string, never rewriting the continuation or splitting a glyph.
+    for end in range(1, len(text) + 1):
+        if _letters(text[:end]) == prefix:
+            break
+    else:
+        return text
+    while end < len(text) and (text[end].isspace() or unicodedata.category(text[end]).startswith("P")):
+        end += 1
+    rest = text[end:]
+    return " " + rest if rest and text.startswith(" ") else rest
+
+
+def spoken_text(chunks: Iterable[Segments]) -> str:
+    """Whisper supplies its own word spacing. Never deduplicate disjoint chunks."""
+    parts = []
+    for segments in chunks:
+        kept = ""
+        previous = None
+        for segment in segments:
+            text, _, window = segment
+            if _keep(segment):
+                if kept and previous != window:
+                    text = repeated_head(kept, text)
+                kept += text
+            previous = window
+        parts.append(kept)
+    return "".join(parts).strip()
 
 
 def _float_audio(pcm: bytes):
@@ -100,7 +149,7 @@ class Backend:
             # Finish a lazy decode before starting the next one.
             decoded.append((list(segments), language))
 
-        text = spoken_text(segment for segments, _ in decoded for segment in segments)
+        text = spoken_text(segments for segments, _ in decoded)
         if not text:
             return TranscriptionResult("", None)
         first_language = language_mode or next(
@@ -169,7 +218,7 @@ class MlxBackend(Backend):
         result = self._transcribe(
             audio, path_or_hf_repo=self.model_path, language=language_mode, condition_on_previous_text=False,
         )
-        segments = ((s["text"], s["compression_ratio"]) for s in result["segments"])
+        segments = ((s["text"], s["compression_ratio"], s["seek"]) for s in result["segments"])
         return segments, result.get("language")
 
 
@@ -186,7 +235,7 @@ class FasterWhisperBackend(Backend):
         segments, info = self._model.transcribe(
             audio, language=language_mode, beam_size=1, condition_on_previous_text=False,
         )
-        return ((s.text, s.compression_ratio) for s in segments), info.language
+        return ((s.text, s.compression_ratio, s.seek) for s in segments), info.language
 
 
 def build_backend(kind: str, model_path: str) -> Backend:
