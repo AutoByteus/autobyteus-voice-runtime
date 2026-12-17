@@ -59,7 +59,11 @@ adding, never by renaming or removing.
   hears each speech chunk separately, without conditioning on previous text. At most
   26 s of audio plus 1 s of silence on each side stays inside Whisper's 30 s window.
   Looping segments (`compression_ratio` > 2.4) are dropped. The rest are joined in order
-  with the model's own spacing. Use the requested language or, in auto mode, the language
+  with the model's own spacing. Within a chunk, if a new decoding window repeats the end
+  of the text so far, the repeated opening is trimmed (at least six letters or digits;
+  for spaced text the match must start at a word boundary). This can remove a genuine
+  repeat at that boundary. No text is deduplicated across separate speech chunks.
+  Use the requested language or, in auto mode, the language
   of the first chunk with a kept segment. Empty text means
   `noSpeech: true`. A request that fails is answered `ok: false` with the error; the worker keeps serving.
 
