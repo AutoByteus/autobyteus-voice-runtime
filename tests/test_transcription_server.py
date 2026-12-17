@@ -43,8 +43,11 @@ class ServerTests(unittest.TestCase):
         with contextlib.closing(http.client.HTTPConnection(*self.server.server_address, timeout=3)) as client:
             client.request("GET" if data is None else "POST", "/v1/models" if data is None else "/v1/audio/transcriptions",
                            data, headers)
-            reply = client.getresponse()
-            result = json.loads(reply.read())
+            # HTTP/1.0 close follows the metadata write in the handler's finally.
+            with client.sock.dup() as connection:
+                reply = client.getresponse()
+                result = json.loads(reply.read())
+                self.assertFalse(connection.recv(1))
             self.assertEqual(reply.status, status)
             return result
 
@@ -54,13 +57,20 @@ class ServerTests(unittest.TestCase):
         self.assertEqual(self.call(200)["data"][0]["id"], "sample")
         log = io.StringIO()
         with patch("ipaddress.ip_address", return_value=Mock(is_loopback=False)), contextlib.redirect_stderr(log):
-            self.assertEqual(self.call(200, form()), {"text": "private words", "language": "zh"})
-            self.service.transcribe.assert_called_once_with(warm_up_pcm(), "zh")
+            self.assertTrue(self.call(200, form()) == {"text": "private words", "language": "zh"})
+            self.assertEqual(self.service.transcribe.call_count, 1)
+            self.assertTrue(self.service.transcribe.call_args.args == (warm_up_pcm(), "zh"))
             self.service.transcribe.side_effect = RuntimeError("private words")
-            self.assertNotIn("private words", str(self.call(500, form())))
-        self.assertNotIn("private", log.getvalue())
-        self.assertNotIn("secret", log.getvalue())
-        self.assertEqual([json.loads(line)["outcome"] for line in log.getvalue().splitlines()], ["ok", "failed"])
+            self.assertFalse("private words" in str(self.call(500, form())))
+            self.service.transcribe.side_effect = None
+            self.service.transcribe.return_value = TranscriptionResult("", None)
+            self.assertTrue(self.call(200, form(seconds=0)) == {"text": ""})
+            self.call(200)
+        self.assertFalse("private" in log.getvalue() or "secret" in log.getvalue())
+        lines = [json.loads(line) for line in log.getvalue().splitlines()]
+        self.assertTrue(all(set(line) == {"type", "at", "from", "seconds", "outcome"} for line in lines))
+        self.assertEqual([line["outcome"] for line in lines], ["transcribed", "failed", "no-speech", "models"])
+        self.assertEqual([line["seconds"] for line in lines], [1, 1, 0, 0])
 
     def test_limits_before_recognition(self):
         self.call(413, b"", **{"Content-Length": str(MAX_BYTES + 1)})
@@ -147,7 +157,7 @@ assert ended.wait(4)
             Path(root, "mlx_whisper.py").write_text("""
 def transcribe(data, **options):
     assert len(data) == 16000
-    return {"text": "hello"}
+    return {"segments": []}
 """)
             Path(root, "numpy.py").write_text("""
 float32 = float
@@ -175,7 +185,7 @@ import sys, time
 def transcribe(data, **options):
     print("warming", file=sys.stderr, flush=True)
     time.sleep(.5)
-    return {"text": "hello"}
+    return {"segments": []}
 """)
             with subprocess.Popen(cmd + ["127.0.0.1", "--port", "0"], env=env, stdin=subprocess.PIPE,
                                   stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as child:

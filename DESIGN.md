@@ -54,17 +54,23 @@ adding, never by renaming or removing.
 - Requests, one JSON object per stdin line:
   `{"type":"transcribe-file","requestId","audioPath","languageMode"}`; replies,
   one per line: `{"requestId","ok","text","detectedLanguage","noSpeech","error"}`.
-  Near-silent audio is answered `noSpeech: true` without using the model. A
-  request that fails is answered `ok: false` with the error; the worker keeps
-  serving.
+  Audio under 0.15 s is dropped without running the model. Model segments scored as
+  non-speech (`no_speech_prob` > 0.65) or looping (`compression_ratio` > 2.4) are
+  dropped. Empty text means `noSpeech: true`. A request that fails is answered
+  `ok: false` with the error; the worker keeps serving.
 
 ## HTTP and preparation
 
 - The CLI also offers `serve-http` (see README). `transcription_server.py` owns the HTTP
-  listener, Bearer check, multipart decoding, limits and metadata-only remote logs. It announces
+  listener, Bearer check, multipart decoding, limits and metadata-only remote logs.
+  Successful request outcomes are `transcribed` (text), `no-speech` (empty text) and
+  `models` (status check). The server announces
   one JSON line with type listening and port after PCM warm-up. It exits on SIGTERM or stdin EOF.
 - `transcription_service.py` serializes calls in arrival order, controls admission and idle unload.
-  The backends share one no-speech rule. File and PCM entries warm through the respective call;
+  `Backend` owns the no-speech rule above, shared by both libraries and both entry points.
+  Its thresholds are measured on whisper-small. On any model change, repeat the normal-level
+  speech and noise sweeps (autobyteus-876 AC-001 and AC-002) on both backends.
+  File and PCM entries warm through the respective call;
   PCM passes a float32 array to the library. Each backend owns releasing its model and cache.
 - Launchers dispatch prepare with --lock-file to `prepare_guard.py` on the system Python before
   bootstrap. Its OS lock covers both environment bootstrap and model download. EOF cancels its

@@ -1,13 +1,11 @@
-import array
 import math
 import shutil
 import socket
 import struct
-import sys
 import wave
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Iterable, Optional
 
 
 _ORIGINAL_GETADDRINFO = socket.getaddrinfo
@@ -30,45 +28,17 @@ def normalize_language_mode(value: Optional[str]) -> Optional[str]:
     return None
 
 
-def is_probable_no_speech(audio_path: str) -> bool:
-    with wave.open(audio_path, "rb") as wav_file:
-        frame_count = wav_file.getnframes()
-        sample_rate = wav_file.getframerate() or 16000
-        sample_width = wav_file.getsampwidth()
-        payload = wav_file.readframes(frame_count)
-
-    return silent(payload, sample_rate, sample_width, frame_count)
+TOO_SHORT_SECONDS = 0.15
+NO_SPEECH_ABOVE = 0.65
+REPETITION_ABOVE = 2.4
 
 
-def silent(payload: bytes, sample_rate: int, sample_width: int, frame_count: int) -> bool:
-    if frame_count == 0 or not payload:
-        return True
-
-    duration_seconds = frame_count / float(sample_rate)
-    if duration_seconds < 0.15:
-        return True
-
-    return pcm_rms(payload, sample_width) < 120
-
-
-ARRAY_TYPECODES = {1: "b", 2: "h", 4: "i"}
-
-
-def pcm_rms(payload: bytes, sample_width: int) -> int:
-    """Root mean square of little-endian signed PCM samples, the value audioop.rms gave."""
-    usable = payload[: len(payload) - len(payload) % sample_width]
-    if sample_width == 3:
-        samples = [
-            int.from_bytes(usable[index : index + 3], "little", signed=True)
-            for index in range(0, len(usable), 3)
-        ]
-    else:
-        samples = array.array(ARRAY_TYPECODES[sample_width], usable)
-        if sys.byteorder == "big":
-            samples.byteswap()
-    if not samples:
-        return 0
-    return int(math.sqrt(sum(sample * sample for sample in samples) / len(samples)))
+def spoken_text(segments: Iterable[tuple[str, float, float]]) -> str:
+    """Whisper supplies its own word spacing, including across segments."""
+    return "".join(
+        text for text, no_speech, compression in segments
+        if no_speech <= NO_SPEECH_ABOVE and compression <= REPETITION_ABOVE
+    ).strip()
 
 
 @dataclass
@@ -84,16 +54,22 @@ class Backend:
     def unload(self) -> None:
         raise NotImplementedError
 
-    def transcribe_pcm16(self, pcm: bytes, language_mode: Optional[str], *, warm_up=False) -> TranscriptionResult:
+    def transcribe_pcm16(self, pcm: bytes, language_mode: Optional[str]) -> TranscriptionResult:
+        if len(pcm) < TOO_SHORT_SECONDS * 32000:
+            return TranscriptionResult("", None)
+
         import numpy as np
 
         audio = np.frombuffer(pcm, dtype="<i2").astype(np.float32) / 32768.0
-        return self._transcribe_audio(audio, language_mode, warm_up)
+        return self._transcribe_audio(audio, language_mode)
 
-    def transcribe_file(self, audio_path: str, language_mode: Optional[str], *, warm_up=False) -> TranscriptionResult:
-        return self._transcribe_audio(audio_path, language_mode, warm_up)
+    def transcribe_file(self, audio_path: str, language_mode: Optional[str]) -> TranscriptionResult:
+        with wave.open(audio_path, "rb") as wav:
+            if wav.getnframes() < TOO_SHORT_SECONDS * wav.getframerate():
+                return TranscriptionResult("", None)
+        return self._transcribe_audio(audio_path, language_mode)
 
-    def _transcribe_audio(self, audio: Any, language_mode: Optional[str], warm_up: bool) -> TranscriptionResult:
+    def _transcribe_audio(self, audio: Any, language_mode: Optional[str]) -> TranscriptionResult:
         raise NotImplementedError
 
 
@@ -138,7 +114,7 @@ class MlxBackend(Backend):
         gc.collect()
         mx.clear_cache()
 
-    def _transcribe_audio(self, audio: Any, language_mode: Optional[str], warm_up: bool) -> TranscriptionResult:
+    def _transcribe_audio(self, audio: Any, language_mode: Optional[str]) -> TranscriptionResult:
         transcribe = self._transcribe
         kwargs: dict[str, Any] = {
             "path_or_hf_repo": self.model_path,
@@ -146,9 +122,10 @@ class MlxBackend(Backend):
         if language_mode:
             kwargs["language"] = language_mode
         result = transcribe(audio, **kwargs)
-        text = str(result.get("text", "")).strip()
-        detected_language = result.get("language")
-        return TranscriptionResult(text=text, detected_language=detected_language)
+        text = spoken_text(
+            (s["text"], s["no_speech_prob"], s["compression_ratio"]) for s in result["segments"]
+        )
+        return TranscriptionResult(text, result.get("language") if text else None)
 
 
 class FasterWhisperBackend(Backend):
@@ -168,19 +145,15 @@ class FasterWhisperBackend(Backend):
     def unload(self) -> None:
         self._model = None
 
-    def _transcribe_audio(self, audio: Any, language_mode: Optional[str], warm_up: bool) -> TranscriptionResult:
+    def _transcribe_audio(self, audio: Any, language_mode: Optional[str]) -> TranscriptionResult:
         segments, info = self._model.transcribe(
             audio,
             language=language_mode,
-            vad_filter=not warm_up,
             beam_size=1,
             condition_on_previous_text=False,
         )
-        parts = [segment.text.strip() for segment in segments if segment.text and segment.text.strip()]
-        return TranscriptionResult(
-            text=" ".join(parts).strip(),
-            detected_language=getattr(info, "language", None),
-        )
+        text = spoken_text((s.text, s.no_speech_prob, s.compression_ratio) for s in segments)
+        return TranscriptionResult(text, info.language if text else None)
 
 
 def build_backend(kind: str, model_path: str) -> Backend:
@@ -197,7 +170,7 @@ class ModelFolderNotFoundError(Exception):
 
 
 def warm_up_pcm() -> bytes:
-    """A 1 s, 440 Hz, 16 kHz mono 16-bit WAV: short, and loud enough not to count as silence."""
+    """A 1 s, 440 Hz, 16 kHz mono PCM16 tone for the first model call."""
     sample_rate = 16000
     samples = (int(10000 * math.sin(2.0 * math.pi * 440.0 * index / sample_rate)) for index in range(sample_rate))
     return b"".join(struct.pack("<h", sample) for sample in samples)

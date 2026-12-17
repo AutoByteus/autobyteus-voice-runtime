@@ -1,3 +1,4 @@
+import struct
 import sys
 import threading
 import time
@@ -17,10 +18,25 @@ class ServiceTests(unittest.TestCase):
         self.timer = Mock(side_effect=lambda seconds, callback: Mock(fire=callback))
         self.service = TranscriptionService(self.backend, self.timer)
 
+    def test_cdd_65_db_with_pauses_reaches_backend(self):
+        # CDD voice recognition: 90 dB SPL corresponds to RMS 2500.
+        # Two seconds at 65 dB with 1.5 s quiet on each side: whole-clip RMS 89.
+        level = round(2500 * 10 ** ((65 - 90) / 20))
+        cycle = struct.pack("<h", level) * 40 + struct.pack("<h", -level) * 40
+        pause = bytes(24000 * 2)
+        pcm = pause + cycle * 400 + pause
+        self.backend.transcribe_pcm16.reset_mock()  # exclude warm-up
+        self.service.transcribe(pcm, "en")
+        self.assertEqual(self.backend.transcribe_pcm16.call_count, 1)
+        data, language = self.backend.transcribe_pcm16.call_args.args
+        self.assertTrue(data == pcm)
+        self.assertEqual(language, "en")
+
     def test_idle_only_after_last_request_and_reload(self):
         self.assertEqual(self.timer.call_args.args[0], 1800)
         first = self.service.idle
-        self.assertEqual(self.service.transcribe(bytes(6000), None).text, "")
+        result = self.service.transcribe(bytes(6000), None)
+        self.assertIs(result, self.backend.transcribe_pcm16.return_value)
         first.fire()
         self.backend.unload.assert_not_called()
         self.service.idle.fire()
@@ -28,9 +44,9 @@ class ServiceTests(unittest.TestCase):
         data = warm_up_pcm()
         self.service.transcribe(data, "zh")
         self.assertEqual(self.backend.load.call_count, 2)
-        self.backend.transcribe_pcm16.assert_called_with(data, "zh")
+        self.assertTrue(self.backend.transcribe_pcm16.call_args.args == (data, "zh"))
         self.service.transcribe(data, "de")
-        self.backend.transcribe_pcm16.assert_called_with(data, None)
+        self.assertTrue(self.backend.transcribe_pcm16.call_args.args == (data, None))
 
     def test_one_active_four_wait_fifo_and_release_on_error(self):
         entered = []

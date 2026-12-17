@@ -1,9 +1,7 @@
-import array
 import contextlib
 import io
 import json
 import math
-import random
 import struct
 import subprocess
 import sys
@@ -12,7 +10,7 @@ import unittest
 import warnings
 import wave
 from pathlib import Path
-from types import ModuleType
+from types import ModuleType, SimpleNamespace
 from typing import Optional
 from unittest import mock
 
@@ -40,22 +38,6 @@ class VoiceInputWorkerTests(unittest.TestCase):
         self.assertEqual(speech_backends.normalize_language_mode("en"), "en")
         self.assertEqual(speech_backends.normalize_language_mode("zh"), "zh")
         self.assertIsNone(speech_backends.normalize_language_mode("de"))
-
-    def test_is_probable_no_speech_detects_silence(self) -> None:
-        with tempfile.TemporaryDirectory(prefix="voice-input-worker-") as temp_dir_name:
-            audio_path = Path(temp_dir_name) / "silence.wav"
-            write_wav(audio_path, [0] * 3200)
-            self.assertTrue(speech_backends.is_probable_no_speech(str(audio_path)))
-
-    def test_is_probable_no_speech_accepts_non_silent_audio(self) -> None:
-        with tempfile.TemporaryDirectory(prefix="voice-input-worker-") as temp_dir_name:
-            audio_path = Path(temp_dir_name) / "tone.wav"
-            samples = [
-                int(10000 * math.sin((index / 16000.0) * 2.0 * math.pi * 440.0))
-                for index in range(3200)
-            ]
-            write_wav(audio_path, samples)
-            self.assertFalse(speech_backends.is_probable_no_speech(str(audio_path)))
 
     def test_prepare_model_install_downloads_into_model_directory(self) -> None:
         with tempfile.TemporaryDirectory(prefix="voice-input-worker-model-") as temp_dir_name:
@@ -104,20 +86,22 @@ class RecordingBackend(speech_backends.Backend):
         if self.warn:
             warnings.warn(self.warn)
 
-    def transcribe_file(self, audio_path, language_mode, *, warm_up=False):
-        if not warm_up:
+    def transcribe_file(self, audio_path, language_mode):
+        if self.clip_path is not None:
             self.events.append(("transcribe", audio_path, language_mode))
+            if Path(audio_path).name == "silence.wav":
+                return speech_backends.TranscriptionResult("", None)
             return speech_backends.TranscriptionResult(text="hello", detected_language="en")
         self.events.append("warm-up")
-        self.clip_path = warm_up_clip = audio_path
-        with wave.open(warm_up_clip, "rb") as wav_file:
+        self.clip_path = audio_path
+        with wave.open(audio_path, "rb") as wav_file:
             self.clip_facts = {
                 "channels": wav_file.getnchannels(), "width": wav_file.getsampwidth(),
                 "rate": wav_file.getframerate(), "frames": wav_file.getnframes(),
             }
-        self.clip_facts["silent"] = speech_backends.is_probable_no_speech(warm_up_clip)
         if self.fail_with:
             raise self.fail_with
+
 
 class WorkerStartTests(unittest.TestCase):
     """`serve` writes `ready` only after the backend loaded and transcribed the warm-up clip (AC-001, AC-004)."""
@@ -153,10 +137,10 @@ class WorkerStartTests(unittest.TestCase):
         self.assertEqual(events, [("build", "mlx", self.model_path), "load", "warm-up", ("emit", "ready")])
         self.assertEqual(stderr, "")
 
-    def test_warm_up_clip_is_a_one_second_non_silent_wav_removed_after_the_start(self) -> None:
+    def test_warm_up_clip_is_a_one_second_wav_removed_after_the_start(self) -> None:
         backend = RecordingBackend([])
         self.serve_with(backend)
-        self.assertEqual(backend.clip_facts, {"channels": 1, "width": 2, "rate": 16000, "frames": 16000, "silent": False})
+        self.assertEqual(backend.clip_facts, {"channels": 1, "width": 2, "rate": 16000, "frames": 16000})
         self.assertIsNotNone(backend.clip_path)
         self.assertFalse(Path(backend.clip_path).exists())
 
@@ -205,9 +189,11 @@ class WorkerStartTests(unittest.TestCase):
             {"type": "transcribe-file", "requestId": "r1", "audioPath": str(tone), "languageMode": "auto"},
             {"type": "ping", "requestId": "r2"},
         ]) + "\n"
-        code, messages, _ = self.serve_with(RecordingBackend([]), stdin_text=requests)
+        backend = RecordingBackend([])
+        code, messages, _ = self.serve_with(backend, stdin_text=requests)
+        self.assertIn(("transcribe", str(silence), "en"), backend.events)
         self.assertEqual(code, 0)
-        self.assertEqual(messages, [
+        self.assertTrue(messages == [
             {"type": "ready", "backendKind": "mlx"},
             {"requestId": "r0", "ok": True, "text": "", "detectedLanguage": None, "noSpeech": True, "error": None},
             {"requestId": "r1", "ok": True, "text": "hello", "detectedLanguage": "en", "noSpeech": False, "error": None},
@@ -219,27 +205,38 @@ class WorkerStartTests(unittest.TestCase):
 class BackendLoadTests(unittest.TestCase):
     """Each backend's `load` imports its library, loads the model and really transcribes the clip (stand-in libraries)."""
 
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.warm_up = speech_backends.write_warm_up_clip(directory.name)
+        request = Path(directory.name) / "request.wav"
+        write_wav(request, [1] * 2400)
+        self.request = str(request)
+
     def test_mlx_load_transcribes_the_clip_through_the_public_call_and_requests_reuse_it(self) -> None:
         calls: list = []
 
         def fake_transcribe(audio_path, **kwargs):
             calls.append((audio_path, kwargs))
-            return {"text": " hi ", "language": "en"}
+            return {"text": "unfiltered", "language": "en", "segments": [
+                {"text": " x", "no_speech_prob": 0.77, "compression_ratio": 1.0},
+                {"text": " hi ", "no_speech_prob": 0.54, "compression_ratio": 1.0},
+            ]}
 
         fake_mlx = ModuleType("mlx_whisper")
         fake_mlx.transcribe = fake_transcribe  # type: ignore[attr-defined]
         backend = speech_backends.MlxBackend("/models/whisper-small-mlx")
         with mock.patch.dict("sys.modules", {"mlx_whisper": fake_mlx}):
             backend.load()
-            backend.transcribe_file("/tmp/warm-up.wav", "en", warm_up=True)
-        self.assertEqual(calls, [("/tmp/warm-up.wav", {"path_or_hf_repo": "/models/whisper-small-mlx", "language": "en"})])
+            backend.transcribe_file(self.warm_up, "en")
+        self.assertEqual(calls, [(self.warm_up, {"path_or_hf_repo": "/models/whisper-small-mlx", "language": "en"})])
         # Requests use what `load` imported: no library import after the start.
         with mock.patch.dict("sys.modules", {"mlx_whisper": None}):
-            result = backend.transcribe_file("/tmp/request.wav", None)
-        self.assertEqual(result, speech_backends.TranscriptionResult(text="hi", detected_language="en"))
-        self.assertEqual(calls[-1], ("/tmp/request.wav", {"path_or_hf_repo": "/models/whisper-small-mlx"}))
+            result = backend.transcribe_file(self.request, None)
+        self.assertTrue(result == speech_backends.TranscriptionResult("hi", "en"))
+        self.assertEqual(calls[-1], (self.request, {"path_or_hf_repo": "/models/whisper-small-mlx"}))
 
-    def test_faster_whisper_load_builds_the_model_and_decodes_the_clip_without_voice_detection(self) -> None:
+    def test_faster_whisper_reuses_the_model_and_consumes_segments_on_every_call(self) -> None:
         constructed: list = []
         transcribed: list = []
         consumed: list = []
@@ -253,70 +250,66 @@ class BackendLoadTests(unittest.TestCase):
 
                 def segments():
                     consumed.append(audio_path)
-                    yield type("Segment", (), {"text": " hi "})()
-                return segments(), type("Info", (), {"language": "en"})()
+                    yield SimpleNamespace(text=" h", no_speech_prob=0.1, compression_ratio=1.0)
+                    yield SimpleNamespace(text=" x", no_speech_prob=0.1, compression_ratio=12.5)
+                    yield SimpleNamespace(text="i ", no_speech_prob=0.1, compression_ratio=1.0)
+
+                return segments(), SimpleNamespace(language="en")
 
         fake_fw = ModuleType("faster_whisper")
         fake_fw.WhisperModel = FakeWhisperModel  # type: ignore[attr-defined]
         backend = speech_backends.FasterWhisperBackend("/models/faster-whisper-small")
         with mock.patch.dict("sys.modules", {"faster_whisper": fake_fw}):
             backend.load()
-            backend.transcribe_file("/tmp/warm-up.wav", "en", warm_up=True)
+            backend.transcribe_file(self.warm_up, "en")
         self.assertEqual(constructed, [("/models/faster-whisper-small", {"device": "cpu", "compute_type": "int8"})])
-        self.assertEqual(transcribed, [("/tmp/warm-up.wav", {
-            "language": "en", "vad_filter": False, "beam_size": 1, "condition_on_previous_text": False,
+        self.assertEqual(transcribed, [(self.warm_up, {
+            "language": "en", "beam_size": 1, "condition_on_previous_text": False,
         })])
-        self.assertEqual(consumed, ["/tmp/warm-up.wav"])
+        self.assertEqual(consumed, [self.warm_up])
         with mock.patch.dict("sys.modules", {"faster_whisper": None}):
-            result = backend.transcribe_file("/tmp/request.wav", "en")
-        self.assertEqual(result, speech_backends.TranscriptionResult(text="hi", detected_language="en"))
-        self.assertEqual(transcribed[-1][1]["vad_filter"], True)
+            result = backend.transcribe_file(self.request, "en")
+        self.assertTrue(result == speech_backends.TranscriptionResult("hi", "en"))
+        self.assertEqual(transcribed[-1], (self.request, transcribed[0][1]))
+        self.assertEqual(consumed, [self.warm_up, self.request])
         self.assertEqual(len(constructed), 1)
 
 
-def rt010_cases() -> list:
-    """The synthetic PCM cases of RT-010 (probes/rms_equivalence.py), generated in the same order with the same seed."""
-    random.seed(7)
-    cases = []
-    for width, low, high in [(1, -128, 127), (2, -32768, 32767), (4, -2**31, 2**31 - 1)]:
-        code = {1: "b", 2: "h", 4: "i"}[width]
-        for name, values in [
-            ("silence", [0] * 4000), ("quiet", [random.randint(-90, 90) for _ in range(4000)]),
-            ("threshold", [119, -119, 120, -120] * 1000), ("full-scale", [high, low] * 2000),
-            ("random", [random.randint(low, high) for _ in range(4000)]),
-        ]:
-            samples = array.array(code, values)
-            if sys.byteorder == "big":
-                samples.byteswap()
-            cases.append((f"{name}-w{width}", samples.tobytes(), width))
-    return cases
+class SpeechDecisionTests(unittest.TestCase):
+    def test_scores_keep_boundaries_and_original_spacing(self):
+        segments = [
+            (" a", 0.54, 1.0), (" x", 0.77, 1.0), (" x", 0.1, 12.5),
+            (" b", 0.65, 2.4), (" 中", 0.1, 1.0), ("文 ", 0.1, 1.0),
+        ]
+        self.assertTrue(speech_backends.spoken_text(segments) == "a b 中文")
+        self.assertFalse(speech_backends.spoken_text([("x", 0.651, 1.0), ("y", 0.1, 2.401)]))
 
+    def test_short_pcm_and_files_skip_model_but_exactly_150_ms_reaches_it(self):
+        backend = speech_backends.Backend()
+        empty = speech_backends.TranscriptionResult("", None)
+        with tempfile.TemporaryDirectory() as root, mock.patch.object(backend, "_transcribe_audio") as transcribe:
+            path = Path(root) / "take.wav"
+            write_wav(path, [1] * 7199, 48000)
+            self.assertEqual(backend.transcribe_file(str(path), None), empty)
+            self.assertEqual(backend.transcribe_pcm16(bytes(4798), None), empty)
+            self.assertEqual(transcribe.call_count, 0)
+            write_wav(path, [1] * 7200, 48000)
+            backend.transcribe_file(str(path), None)
+            with mock.patch.dict("sys.modules", {"numpy": mock.MagicMock()}):
+                backend.transcribe_pcm16(bytes(4800), None)
+            self.assertEqual(transcribe.call_count, 2)
 
-def pcm24(values: list) -> bytes:
-    return b"".join(value.to_bytes(3, "little", signed=True) for value in values)
-
-
-class LoudnessTests(unittest.TestCase):
-    """`pcm_rms` gives the values `audioop.rms` gave (RT-010, evidence/P5-rms-equivalence.txt), without `audioop`."""
-
-    RT010_VALUES = {
-        "silence-w1": 0, "quiet-w1": 52, "threshold-w1": 119, "full-scale-w1": 127, "random-w1": 73,
-        "silence-w2": 0, "quiet-w2": 52, "threshold-w2": 119, "full-scale-w2": 32767, "random-w2": 18698,
-        "silence-w4": 0, "quiet-w4": 51, "threshold-w4": 119, "full-scale-w4": 2147483647, "random-w4": 1231625032,
-    }
-
-    def test_equals_the_audioop_values_of_rt010(self) -> None:
-        results = {name: speech_backends.pcm_rms(payload, width) for name, payload, width in rt010_cases()}
-        self.assertEqual(results, self.RT010_VALUES)
-
-    def test_three_byte_samples(self) -> None:
-        self.assertEqual(speech_backends.pcm_rms(pcm24([119, -119, 120, -120] * 10), 3), 119)
-        self.assertEqual(speech_backends.pcm_rms(pcm24([8388607, -8388608] * 10), 3), 8388607)
-
-    def test_empty_payload_is_zero_and_a_partial_trailing_sample_is_ignored(self) -> None:
-        self.assertEqual(speech_backends.pcm_rms(b"", 2), 0)
-        self.assertEqual(speech_backends.pcm_rms(b"\x10", 2), 0)
-        self.assertEqual(speech_backends.pcm_rms(struct.pack("<hh", 300, -300) + b"\x10", 2), 300)
+    def test_rejected_segments_leave_no_language_on_either_backend(self):
+        segment = {"text": "x", "no_speech_prob": 0.77, "compression_ratio": 1.0}
+        mlx = speech_backends.MlxBackend("model")
+        mlx._transcribe = mock.Mock(return_value={"segments": [segment], "language": "en"})
+        faster = speech_backends.FasterWhisperBackend("model")
+        faster._model = mock.Mock()
+        faster._model.transcribe.return_value = ([SimpleNamespace(**segment)], SimpleNamespace(language="en"))
+        with tempfile.TemporaryDirectory() as root:
+            path = speech_backends.write_warm_up_clip(root)
+            for backend in [mlx, faster]:
+                self.assertTrue(backend.transcribe_file(path, None) == speech_backends.TranscriptionResult("", None))
 
 
 class StartFailureProcessTests(unittest.TestCase):
