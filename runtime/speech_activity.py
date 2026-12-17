@@ -19,10 +19,9 @@ def _span(probabilities, length: int) -> Optional[tuple[int, int]]:
     first = end = silence = None
     for i, probability in enumerate(probabilities):
         position = i * WINDOW
-        if probability >= THRESHOLD:
+        # The final padding-only window cannot start or reopen a speech region.
+        if probability >= THRESHOLD and position < length:
             if first is None:
-                if position >= length:
-                    return None  # only the final padding window fired
                 first = position
             silence = end = None
         elif probability < NEG_THRESHOLD and first is not None and end is None:

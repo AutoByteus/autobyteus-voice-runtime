@@ -20,6 +20,11 @@ class SpanTests(unittest.TestCase):
         self.assertEqual(_span(scores, len(scores) * 512), (0, 3 * 512 + 6400))
         self.assertIsNone(_span([0.49, 0.6], 512))  # final padding alone is not speech
 
+    def test_padding_window_cannot_reopen_a_finished_span(self):
+        scores = [0.6] + [0.0] * 80
+        length = len(scores) * 512
+        self.assertEqual(_span(scores + [0.6], length), (0, 512 + 6400))
+
 
 @unittest.skipUnless(importlib.util.find_spec("onnxruntime"), "requires runtime dependencies")
 class DetectorTests(unittest.TestCase):
