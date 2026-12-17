@@ -4,14 +4,13 @@ import json
 import os
 import re
 import sys
-import tempfile
 import traceback
 import warnings
 from pathlib import Path
 from typing import Any
 
-from speech_backends import (Backend, ModelFolderNotFoundError, build_backend, is_probable_no_speech,
-                             normalize_language_mode, prepare_model_install, write_warm_up_clip)
+from speech_backends import (Backend, ModelFolderNotFoundError, build_backend,
+                             normalize_language_mode, prepare_model_install)
 
 
 def start_backend(kind: str, model_path: str) -> Backend:
@@ -22,9 +21,8 @@ def start_backend(kind: str, model_path: str) -> Backend:
     # failure text callers show).
     warnings.filterwarnings("ignore", message="urllib3 v2 only supports OpenSSL")
     backend = build_backend(kind, model_path)
-    with tempfile.TemporaryDirectory(prefix="voice-input-warm-up-") as directory:
-        backend.load()
-        backend.transcribe_file(write_warm_up_clip(directory), "en", warm_up=True)
+    backend.load()
+    backend.warm_up()
     return backend
 
 
@@ -102,24 +100,13 @@ def main() -> int:
             audio_path = payload["audioPath"]
             language_mode = normalize_language_mode(payload.get("languageMode"))
 
-            if is_probable_no_speech(audio_path):
-                emit({
-                    "requestId": request_id,
-                    "ok": True,
-                    "text": "",
-                    "detectedLanguage": None,
-                    "noSpeech": True,
-                    "error": None,
-                })
-                continue
-
             result = backend.transcribe_file(audio_path, language_mode)
             emit({
                 "requestId": request_id,
                 "ok": True,
                 "text": result.text,
                 "detectedLanguage": result.detected_language,
-                "noSpeech": False,
+                "noSpeech": not result.text,
                 "error": None,
             })
         except Exception as error:  # pragma: no cover - exercised through integration

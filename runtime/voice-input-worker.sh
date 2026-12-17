@@ -4,7 +4,6 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 RUNTIME_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 VENV_DIR="$RUNTIME_ROOT/.venv"
-BOOTSTRAP_STAMP="$VENV_DIR/.bootstrap-complete"
 
 find_python() {
   local candidates=()
@@ -49,7 +48,5 @@ if [[ "$1" == prepare && " $* " == *" --lock-file "* ]]; then
   exec "$python_bin" "$RUNTIME_ROOT/prepare_guard.py" "$@"
 fi
 backend="$(resolve_backend "$@")"
-if [[ ! -x "$VENV_DIR/bin/python" || ! -f "$BOOTSTRAP_STAMP" ]]; then
-  "$python_bin" "$RUNTIME_ROOT/prepare_guard.py" bootstrap --backend "$backend"
-fi
+"$python_bin" "$RUNTIME_ROOT/prepare_guard.py" bootstrap --backend "$backend"
 exec "$VENV_DIR/bin/python" "$RUNTIME_ROOT/voice_input_worker.py" "$@"

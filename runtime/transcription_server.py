@@ -84,7 +84,7 @@ class Handler(BaseHTTPRequestHandler):
                 return self.fail(401, "The transcription server refused the key.", "refused-key", unread=length)
         if self.command == "GET" and self.path == "/v1/models":
             model = {"id": self.server.model, "object": "model"}
-            return self.send_json(200, {"object": "list", "data": [model]}, "ok")
+            return self.send_json(200, {"object": "list", "data": [model]}, "models")
         if self.command != "POST" or self.path != "/v1/audio/transcriptions":
             return self.fail(404, "Unknown transcription route.", unread=length)
         if length > MAX_BYTES:
@@ -105,7 +105,7 @@ class Handler(BaseHTTPRequestHandler):
         answer = {"text": result.text}
         if result.detected_language:
             answer["language"] = result.detected_language
-        self.send_json(200, answer, "ok")
+        self.send_json(200, answer, "transcribed" if result.text else "no-speech")
 
     def unsupported_audio(self, unread=0):
         self.fail(400, "Expected a 16 kHz mono PCM16 WAV.", "unsupported-audio", unread=unread)

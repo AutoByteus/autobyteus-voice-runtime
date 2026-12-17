@@ -4,7 +4,6 @@ setlocal enabledelayedexpansion
 set "SCRIPT_DIR=%~dp0"
 for %%I in ("%SCRIPT_DIR%..") do set "RUNTIME_ROOT=%%~fI"
 set "VENV_DIR=%RUNTIME_ROOT%\.venv"
-set "BOOTSTRAP_STAMP=%VENV_DIR%\.bootstrap-complete"
 
 set "GUARDED="
 set "BACKEND="
@@ -51,11 +50,7 @@ if defined GUARDED (
   "%PYTHON_EXE%" %PYTHON_FLAG% "%RUNTIME_ROOT%\prepare_guard.py" %*
   exit /b !ERRORLEVEL!
 )
-if not exist "%VENV_DIR%\Scripts\python.exe" goto bootstrap
-if exist "%BOOTSTRAP_STAMP%" goto run
-:bootstrap
 "%PYTHON_EXE%" %PYTHON_FLAG% "%RUNTIME_ROOT%\prepare_guard.py" bootstrap --backend "%BACKEND%" || exit /b 1
-:run
 "%VENV_DIR%\Scripts\python.exe" "%RUNTIME_ROOT%\voice_input_worker.py" %*
 exit /b %ERRORLEVEL%
 
